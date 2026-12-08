@@ -207,10 +207,15 @@ def run_now(
 
     # Step 0: 先同步个股维表, 再解析标的池 — 确保标的池基于最新 instruments
     emit("sync_instruments", 2, "同步个股维表…")
-    inst_rows = instrument_sync.sync_instruments(repo.store.data_dir)
-    if inst_rows > 0:
-        _refresh_instruments_view(repo)
-    emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
+    try:
+        inst_rows = instrument_sync.sync_instruments(repo.store.data_dir)
+        if inst_rows > 0:
+            _refresh_instruments_view(repo)
+        emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
+    except Exception as e:  # noqa: BLE001 -- 维表不完整时保留旧表, 管道降级继续, 末尾如实标记失败
+        stage_errors.append(f"sync_instruments: {e}")
+        inst_rows = 0
+        emit("sync_instruments", 8, "个股维表同步失败,沿用旧维表")
     _invalidate("instruments")
 
     emit("resolve_universe", 9, "解析标的池…")
