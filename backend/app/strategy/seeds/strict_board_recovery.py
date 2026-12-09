@@ -1,8 +1,15 @@
-"""断板反包严格 — 连板≥2后断板1-2个交易日, 当日涨停反包（观察池，与放量涨停主池并行 A/B）
+"""断板反包候选 — 连板≥2后处于第1-2个断板日的股票（次日竞价确认赌当日反包）
 
-2026-12-09 设立: 主池 broken_board_recovery 实为"放量涨停"(无形态约束), 本策略补齐
-原描述的严格断板形态用于并行观察。历史研究口径下信号约 2.3 只/信号日,
-样本期望劣于主池(见 record/gupiao/tsp-selection-optimization-20261209.md), 仅作对照, 不作主池。
+2026-12-09 设立。信号语义: T日收盘时, 该股此前连板≥2 且已断板1-2个交易日,
+尚未反包 —— T日入候选池, T+1 竞价确认(高开+量比)后开盘买入, 赌 T+1 当天
+涨停反包。不是在反包确认后才给信号(那样买入点已过)。
+
+实现注意: 连板数直接取面板 consecutive_limit_ups 列(与 enriched 同源);
+禁止在 compute_signals 里迭代调用 valid_shift —— 会毒化引擎共享矩阵状态
+(实测导致全部 matrix 策略 entry 清零, 见 b23c505 提交说明)。
+
+历史研究口径(90日): 候选日均 ~19 只; 次日无过滤均值 -0.7%、涨停反包率 9.6%
+—— 候选池本身无 edge, 期望由竞价确认层筛选产生。
 """
 
 import numpy as np
@@ -19,14 +26,13 @@ from app.backtest.matrix import (
 
 META = {
     "id": "strict_board_recovery",
-    "name": "断板反包严格",
-    "description": "连板≥2后断板1-2个交易日, 当日涨停反包（严格形态观察池, 非主池）",
-    "tags": ["涨停", "反包", "观察"],
+    "name": "断板反包候选",
+    "description": "连板≥2后断板1-2个交易日的候选池(次日竞价确认赌当日反包, 非反包确认后信号)",
+    "tags": ["涨停", "反包", "候选池"],
     "asset_types": ["stock"],
     "timeframes": ["1d"],
     "params": [
         {"id": "min_boards", "label": "连板数下限", "type": "int", "default": 2, "min": 2, "max": 10, "step": 1},
-        {"id": "require_limit_up", "label": "反包日要求涨停", "type": "bool", "default": True},
     ],
     "scoring": {"change_pct": 0.4, "vol_ratio_5d": 0.3, "momentum_5d": 0.3},
     "order_by": "score",
@@ -50,23 +56,21 @@ class StrictBoardRecoveryMatrixStrategy:
         return 60
 
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
-        lu = market.limit_up_locked.astype(bool)
-        lu_f = market.limit_up_locked.astype(np.float32)
-        # 连板数直接取面板列 (与 enriched consecutive_limit_ups 同源), 不再手搓 streak。
-        cons = np.asarray(market.field("consecutive_limit_ups"), dtype=np.float32)
+        # 连板数取面板列(涨停日>0, 非涨停日0); 断板 = 当日连板数为0。
+        cons = np.nan_to_num(
+            np.asarray(market.field("consecutive_limit_ups"), dtype=np.float32), nan=0.0
+        )
         min_boards = float(params.get("min_boards", 2))
 
-        broke_1 = np.nan_to_num(shift(lu_f, 1), nan=1.0) < 0.5
-        broke_2 = np.nan_to_num(shift(lu_f, 2), nan=1.0) < 0.5
+        cons_1ago = np.nan_to_num(shift(cons, 1), nan=0.0)
         cons_2ago = np.nan_to_num(shift(cons, 2), nan=0.0)
-        cons_3ago = np.nan_to_num(shift(cons, 3), nan=0.0)
 
-        shape_1d = (cons_2ago >= min_boards) & broke_1
-        shape_2d = (cons_3ago >= min_boards) & broke_2 & broke_1
+        # 断板第1天: 昨日连板>=min_boards, 今日断板
+        break_day_1 = (cons_1ago >= min_boards) & (cons < 0.5)
+        # 断板第2天: 前日连板>=min_boards, 昨日今日均断板
+        break_day_2 = (cons_2ago >= min_boards) & (cons_1ago < 0.5) & (cons < 0.5)
 
-        entry = shape_1d | shape_2d
-        if params.get("require_limit_up", True):
-            entry &= lu
+        entry = break_day_1 | break_day_2
 
         ma5 = matrix_feature(market, "ma5")
         exit_ = (market.close < ma5) & (
