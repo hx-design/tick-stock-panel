@@ -17,7 +17,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -95,6 +95,33 @@ def _timestamp_date_cn(ts_val: Any) -> date | None:
         return datetime.fromtimestamp(sec, tz=CN_TZ).date()
     except (OSError, OverflowError, ValueError):
         return None
+
+
+def _snapshots_outside_auction_window(snapshots: list[dict[str, Any]]) -> bool:
+    """快照时间戳全部落在竞价窗口(09:25:00~09:30:30)之外 → 判为口径污染。
+
+    窗口外 (盘中/盘后) 的实时快照 volume 是累计成交量而非竞价量, 落库会把
+    auction_vol_ratio 放大一个数量级 (2026-12-09 实测: 西安饮食 9:25 正确 26.1
+    vs 11:35 手拉 80.3; 皖通科技 18.5 vs 600.5)。scheduled 窗口内拉取的快照
+    时间戳在 09:25~09:30, 不受影响。无法解析时间戳时不拦截 (保守放行)。
+    """
+    times = []
+    for item in snapshots:
+        if not isinstance(item, dict):
+            continue
+        num = _to_finite_float(item.get("timestamp"))
+        if num is None or num <= 0:
+            continue
+        sec = num / 1000.0 if num >= 1e11 else num
+        try:
+            times.append(datetime.fromtimestamp(sec, tz=CN_TZ))
+        except (OSError, OverflowError, ValueError):
+            continue
+    if not times:
+        return False
+    start = time(9, 25, 0)
+    end = time(9, 30, 30)
+    return all(not (start <= t.time() < end) for t in times)
 
 
 @dataclass(frozen=True)
@@ -244,6 +271,14 @@ class AuctionScanCollector(ExtCollector):
                 rows=(),
                 skipped_reason=(
                     f"{context.target_date.isoformat()} 快照时间戳非当日，跳过落盘（可能为非交易日）"
+                ),
+            )
+        if _snapshots_outside_auction_window(snapshots):
+            return ExtCollectorResult(
+                rows=(),
+                skipped_reason=(
+                    "快照时间戳不在竞价窗口(09:25~09:30)，volume 为累计量而非竞价量，"
+                    "拒绝落盘避免 auction_vol_ratio 污染（回测库只收 9:25 竞价终态）"
                 ),
             )
 
