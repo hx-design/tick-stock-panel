@@ -222,9 +222,9 @@ class AuctionScanCollector(ExtCollector):
     params_schema: ClassVar[Mapping[str, Any]] = {
         "min_open_gap_pct": {
             "type": "float",
-            "label": "最低高开幅度 (小数制，如 0.05=5%)",
+            "label": "最低高开幅度 (小数制，如 0.05=5%；-0.35=全盘落地)",
             "default": MIN_OPEN_GAP_PCT,
-            "min": 0.0,
+            "min": -0.35,
             "max": 0.30,
         },
         "min_auction_vol_ratio": {
@@ -254,7 +254,7 @@ class AuctionScanCollector(ExtCollector):
         name_map = market.get_name_map()
 
         min_gap = _resolve_param_float(
-            context.params, "min_open_gap_pct", MIN_OPEN_GAP_PCT, minimum=0.0,
+            context.params, "min_open_gap_pct", MIN_OPEN_GAP_PCT, minimum=-0.35,
         )
         min_ratio = _resolve_param_float(
             context.params, "min_auction_vol_ratio", MIN_AUCTION_VOL_RATIO, minimum=0.0,
