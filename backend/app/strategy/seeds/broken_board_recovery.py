@@ -1,4 +1,4 @@
-"""断板反包 — 涨停 + 放量 + 涨幅 >3%"""
+"""放量涨停 — 涨停 + 放量 + 涨幅过滤（2026-12-09 正名：实现无连板断板形态，原误名"断板反包"）"""
 
 import numpy as np
 
@@ -14,8 +14,8 @@ from app.backtest.matrix import (
 
 META = {
     "id": "broken_board_recovery",
-    "name": "断板反包",
-    "description": "连板≥2后断板1-2天, 出现放量反包信号",
+    "name": "放量涨停",
+    "description": "当日涨停 + 量比/涨幅过滤的强势候选池（实现即此，无连板断板形态约束；严格形态见 strict_board_recovery）",
     "tags": ["涨停", "反包"],
     "asset_types": ["stock"],
     "timeframes": ["1d"],
