@@ -83,6 +83,8 @@ cp .env.example .env       # 按需填 TICKFLOW_API_KEY(留空 = None 模式)
 - 后端 → <http://localhost:3018> · 前端 → <http://localhost:3011>
 - 自定义端口:`BACKEND_PORT=8000 FRONTEND_PORT=5173 ./dev.sh`
 
+- 集合竞价轨迹扩展的启用和盘前验收见[集合竞价轨迹](../backend/app/custom/auction_track/README.md)。
+
 ### 手动分别启动(不想用 dev.sh)
 
 ```bash

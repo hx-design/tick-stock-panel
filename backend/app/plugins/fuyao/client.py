@@ -214,6 +214,25 @@ class FuyaoClient(FuyaoHistoryClient):
             params["date"] = date
         return self._get("/api/a-share/auction/short-term-benchmark", params)
 
+    def auction_snapshot(self, thscodes: list[str], stage: str = "live") -> dict:
+        """集合竞价快照 (/api/a-share/auction/snapshot)。返回 data 原始容器:
+        {timestamp, auction_phase, data_status, total, item[]}。
+
+        item 行为竞价原生字段: thscode/name/auction_price/auction_pct/
+        auction_volume/auction_amount/auction_unmatched/auction_turnover_pct/
+        auction_yesterday_ratio_pct/auction_volume_ratio/pre_close_price 等。
+        thscodes 单次上限 100 只(超出直接报错, 由调用方分批, 不静默截断);
+        stage=live(竞价进行中的实时撮合态) | final(竞价终态)。
+        """
+        if not thscodes:
+            return {}
+        if len(thscodes) > 100:
+            raise FuyaoError("集合竞价快照单次最多 100 只 thscodes, 请分批请求")
+        return self._get(
+            "/api/a-share/auction/snapshot",
+            {"thscodes": ",".join(thscodes), "stage": stage},
+        )
+
     # ---- 市场 dump ----
     def dump_download_url(self, dump_kind: str) -> dict:
         """获取 dump 预签名下载信息(约 300s 有效)。

@@ -1,0 +1,485 @@
+"""9:15-9:25 竞价轨迹采集扩展 (识别集合竞价走势真假的原始轨迹留存)。
+
+两张表互补 (2026-12-09 owner 拍板双表并行):
+
+- ``ext_auction_track``: 全市场快照轨迹 — ``get_realtime_stocks()`` 每 30 秒
+  一轮, 每轮每票一行**追加**落盘 (``time_field`` 日内多盘语义, 按
+  [symbol, time] 去重), 覆盖任何后续进入双池的命中票。
+- ``ext_auction_track_pool``: 候选池竞价原生轨迹 — fuyao 专用竞价接口
+  ``/api/a-share/auction/snapshot`` (stage=live) 轮询「上一交易日双池策略成员 ∪
+  自选 ∪ collector_params 附加名单」, 字段竞价原生 (含未匹配量
+  ``auction_unmatched``, 诱多/诱空判定的盘口维度), thscodes ≤100/请求分批
+  不截断。9:27 分析端先读本表, 缺票回退全市场表。
+
+公共纪律:
+- 9:15-9:20 可撤单段照存: 撤单造成的假拉升/假下杀本身就是分析素材,
+  是否「真强/诱多」由分析端按 time 切段判断, 采集端不做取舍。
+- 仅写目标交易日且处于竞价窗口 [09:15:00, 09:25:30) 的快照。
+  无有效时间戳的行或批次视为缺数据。
+- 口径注意: 全市场表 ``change_pct`` 为小数制 (仓库通用口径); 池表
+  ``auction_pct`` 等为接口原生百分数制 (0.53 = +0.53%), 两表不混用。
+"""
+from __future__ import annotations
+
+import contextlib
+import logging
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, time as dt_time, timedelta
+from pathlib import Path
+from typing import Any, ClassVar
+
+from app.custom.auction_scan import _is_a_share_stock_symbol, _to_finite_float
+from app.extensions import (
+    BACKEND_EXTENSION_API_VERSION,
+    BackendExtensionRegistrar,
+    ExtCollector,
+    ExtCollectorContext,
+    ExtCollectorResult,
+    ExtensionContext,
+)
+from app.extensions.market_access import CoreMarketAccess
+from app.market_time import CN_TZ, cn_now
+from app.services import strategy_cache, watchlist
+from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig
+from app.services.trading_day import announced_weekday_closures
+
+logger = logging.getLogger(__name__)
+
+EXTENSION_ID = "auction_track"
+EXTENSION_API_VERSION = BACKEND_EXTENSION_API_VERSION
+
+COLLECTOR_ID = "auction_track.track_915"
+EXT_CONFIG_ID = "ext_auction_track"
+
+# 轨迹窗口: 09:15:00 起采, 末轮约 09:24:5x (调度窗口 09:15-09:25 开区间尾)。
+# 上界放宽到 09:25:30 容忍服务端时间戳滞后, 与 auction_scan 下界衔接。
+TRACK_WINDOW_START = dt_time(9, 15, 0)
+TRACK_MATCH_END = dt_time(9, 25)
+TRACK_WINDOW_END = dt_time(9, 25, 30)
+
+TIME_FIELD = "time"  # 日内多盘时间列 (HH:MM:SS), 追加语义的 dedup 键
+
+AUCTION_TRACK_FIELDS: tuple[dict[str, str], ...] = (
+    {"name": "symbol", "dtype": "string", "label": "代码"},
+    {"name": "time", "dtype": "string", "label": "快照时刻"},
+    {"name": "price", "dtype": "float", "label": "匹配价"},
+    {"name": "volume", "dtype": "float", "label": "匹配量(手)"},
+    {"name": "change_pct", "dtype": "float", "label": "涨跌幅"},
+    {"name": "collected_at", "dtype": "string", "label": "采集时间"},
+)
+
+
+def _snapshot_at_cn(ts_val: Any) -> datetime | None:
+    """将供应商秒或毫秒时间戳转换为北京时间。"""
+    num = _to_finite_float(ts_val)
+    if num is None or num <= 0:
+        return None
+    sec = num / 1000.0 if num >= 1e11 else num
+    try:
+        return datetime.fromtimestamp(sec, tz=CN_TZ)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _timestamp_issue(at: datetime, target_date: date) -> str | None:
+    if at.date() != target_date:
+        return f"快照时间戳非当日 ({at.date()}，目标 {target_date})"
+    if not TRACK_WINDOW_START <= at.time() < TRACK_WINDOW_END:
+        return "快照时间戳不在竞价轨迹窗口(09:15~09:25:30)"
+    return None
+
+
+@dataclass(frozen=True)
+class TrackStats:
+    total_snapshots: int
+    kept: int
+    skipped_invalid: int
+    timestamp_issues: tuple[str, ...]
+
+
+def track_auction_snapshots(
+    snapshots: list[dict[str, Any]],
+    *,
+    collected_at: str,
+    target_date: date,
+    excluded_symbols: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], TrackStats]:
+    """纯函数：一轮全市场快照 → 轨迹行 (每票一行, 含可撤单段, 不筛选涨跌)。
+
+    - ``time``: 快照服务端时间戳的北京时刻；必须属于目标日期及竞价窗口。
+    - ``price``: open>0 取 open (9:25 后终态), 否则 last_price (竞价进行段
+      匹配价); 两者皆无效且 volume 也无效 → 跳过该行 (无信息量)。
+    - 其余字段缺失存 None, 不用昨收/0 伪装。
+    """
+    excluded = excluded_symbols or set()
+    deduped: dict[str, tuple[dict[str, Any], datetime]] = {}
+    timestamp_issues: set[str] = set()
+    skipped_invalid = 0
+
+    for item in snapshots:
+        if not isinstance(item, dict):
+            skipped_invalid += 1
+            continue
+        symbol = str(item.get("symbol") or "").strip().upper()
+        if not symbol or symbol in excluded or not _is_a_share_stock_symbol(symbol):
+            continue
+        snapshot_at = _snapshot_at_cn(item.get("timestamp"))
+        if snapshot_at is None:
+            skipped_invalid += 1
+            continue
+        if issue := _timestamp_issue(snapshot_at, target_date):
+            timestamp_issues.add(issue)
+            continue
+        deduped[symbol] = (item, snapshot_at)
+
+    rows: list[dict[str, Any]] = []
+    for symbol, (snap, snapshot_at) in deduped.items():
+        open_price = _to_finite_float(snap.get("open"))
+        last_price = _to_finite_float(snap.get("last_price"))
+        price = last_price
+        if snapshot_at.time() >= TRACK_MATCH_END and open_price is not None and open_price > 0:
+            price = open_price
+        volume = _to_finite_float(snap.get("volume"))
+        change_pct = _to_finite_float(snap.get("change_pct"))
+        if price is None and volume is None:
+            skipped_invalid += 1
+            continue
+        rows.append({
+            "symbol": symbol,
+            "time": snapshot_at.strftime("%H:%M:%S"),
+            "price": price,
+            "volume": volume,
+            "change_pct": change_pct,
+            "collected_at": collected_at,
+        })
+
+    rows.sort(key=lambda r: r["symbol"])
+    return rows, TrackStats(
+        total_snapshots=len(snapshots),
+        kept=len(rows),
+        skipped_invalid=skipped_invalid,
+        timestamp_issues=tuple(sorted(timestamp_issues)),
+    )
+
+
+class AuctionTrackCollector(ExtCollector):
+    """9:15-9:25 竞价轨迹采集器 (每轮追加, 不覆写当日分区)。"""
+
+    label = "9:15-9:25 竞价轨迹"
+    description = "竞价进行段每 30 秒采集全市场 A 股匹配价/量轨迹, 每轮每票一行追加落盘 (含 9:15-9:20 可撤单段)"
+    default_mode = "timeseries"
+    default_fields = AUCTION_TRACK_FIELDS
+    params_schema: ClassVar[Mapping[str, Any]] = {}
+
+    def collect(self, context: ExtCollectorContext) -> ExtCollectorResult:
+        market = context.market or CoreMarketAccess(context.data_dir, context.repository)
+        snapshots, partial_errors = market.get_realtime_stocks()
+
+        excluded = market.get_excluded_non_stock_symbols()
+        now = cn_now()
+        rows, stats = track_auction_snapshots(
+            snapshots,
+            collected_at=now.replace(microsecond=0).isoformat(),
+            target_date=context.target_date,
+            excluded_symbols=excluded,
+        )
+        if not rows:
+            if stats.timestamp_issues and not partial_errors and not stats.skipped_invalid:
+                return ExtCollectorResult(rows=(), skipped_reason="；".join(stats.timestamp_issues))
+            raise RuntimeError(
+                f"轨迹采集 0 行有效数据 (总快照 {stats.total_snapshots}), 拒绝写入空分区"
+            )
+        if stats.skipped_invalid:
+            partial_errors = (*partial_errors, f"全市场快照 {stats.skipped_invalid} 行缺少有效数据或时间戳")
+        return ExtCollectorResult(
+            rows=tuple(rows),
+            message=f"轨迹 {stats.kept} 只 (总快照 {stats.total_snapshots}) @ {now.strftime('%H:%M:%S')}",
+            allow_empty=False,
+            partial_errors=(*partial_errors, *stats.timestamp_issues),
+            replace_partition=False,
+        )
+
+
+def build_default_auction_track_config() -> ExtConfig:
+    """构造默认关闭的竞价轨迹扩展表配置 (time_field 开启日内追加语义)。"""
+    return ExtConfig(
+        id=EXT_CONFIG_ID,
+        label="9:15-9:25 竞价轨迹",
+        mode="timeseries",
+        description=(
+            "竞价进行段 09:15-09:25 每 30 秒采集全市场 A 股匹配价/匹配量轨迹, "
+            "每轮每票一行追加落盘 (含 9:15-9:20 可撤单段, 真强/诱多由分析端按 "
+            "time 切段判断); 不补录历史, 仅从启用后开始积累"
+        ),
+        fields=[
+            ExtField(f["name"], f["dtype"], f["label"])
+            for f in AUCTION_TRACK_FIELDS
+        ],
+        pull=PullConfig(
+            url="",
+            collector=COLLECTOR_ID,
+            enabled=False,
+            schedule_seconds=30,
+            schedule_trading_only=True,
+            time_window_start="09:15",
+            time_window_end="09:25",
+            time_field=TIME_FIELD,
+            granularity="intraday",
+            timeout_seconds=60,
+        ),
+    )
+
+
+def ensure_auction_track_config(data_dir: Path) -> ExtConfig:
+    """首次启动时写入默认关闭的扩展表配置；已存在时绝不覆盖用户配置。"""
+    store = ExtConfigStore(data_dir)
+    existing = store.get(EXT_CONFIG_ID)
+    if existing is not None:
+        return existing
+    config = build_default_auction_track_config()
+    try:
+        store.create(config)
+    except FileExistsError:
+        return store.get(EXT_CONFIG_ID) or config
+    return config
+
+
+# ---------------------------------------------------------------------------
+# 候选池竞价原生轨迹 (fuyao /api/a-share/auction/snapshot, stage=live)
+# ---------------------------------------------------------------------------
+
+POOL_COLLECTOR_ID = "auction_track.pool_915"
+POOL_EXT_CONFIG_ID = "ext_auction_track_pool"
+POOL_BATCH_SIZE = 100          # 接口 thscodes 单次上限
+POOL_BATCH_INTERVAL_S = 0.15   # 批间隔, 与 fuyao client 页间隔同礼貌口径
+
+POOL_FIELDS: tuple[dict[str, str], ...] = (
+    {"name": "symbol", "dtype": "string", "label": "代码"},
+    {"name": "name", "dtype": "string", "label": "名称"},
+    {"name": "time", "dtype": "string", "label": "快照时刻"},
+    {"name": "auction_price", "dtype": "float", "label": "竞价匹配价"},
+    {"name": "auction_pct", "dtype": "float", "label": "竞价涨跌幅(%)"},
+    {"name": "auction_volume", "dtype": "float", "label": "竞价匹配量(手)"},
+    {"name": "auction_amount", "dtype": "float", "label": "竞价成交额"},
+    {"name": "auction_unmatched", "dtype": "float", "label": "竞价未匹配量"},
+    {"name": "auction_turnover_pct", "dtype": "float", "label": "竞价换手率(%)"},
+    {"name": "auction_yesterday_ratio_pct", "dtype": "float", "label": "竞价昨比(%)"},
+    {"name": "auction_volume_ratio", "dtype": "float", "label": "竞价量比"},
+    {"name": "pre_close_price", "dtype": "float", "label": "昨收价"},
+    {"name": "collected_at", "dtype": "string", "label": "采集时间"},
+)
+
+_POOL_FLOAT_FIELDS = (
+    "auction_price", "auction_pct", "auction_volume", "auction_amount",
+    "auction_unmatched", "auction_turnover_pct", "auction_yesterday_ratio_pct",
+    "auction_volume_ratio", "pre_close_price",
+)
+
+
+POOL_STRATEGIES = ("broken_board_recovery", "strict_board_recovery")
+
+
+def resolve_pool_symbols(
+    data_dir: Path, params: Mapping[str, Any], target_date: date,
+) -> tuple[list[str], tuple[str, ...]]:
+    """上一交易日双池成员 ∪ 自选 ∪ 附加名单，并报告缺失的策略结果。"""
+    previous_day = target_date - timedelta(days=1)
+    closures = announced_weekday_closures()
+    while previous_day.weekday() >= 5 or previous_day in closures:
+        previous_day -= timedelta(days=1)
+    as_of = previous_day.isoformat()
+
+    symbols: set[str] = set()
+    errors: list[str] = []
+    cache = strategy_cache.read_cache(data_dir) or {}
+    results = cache.get("results") or {}
+    for strategy_id in POOL_STRATEGIES:
+        result = results.get(strategy_id)
+        if (
+            not isinstance(result, dict)
+            or result.get("as_of") != as_of
+            or not isinstance(result.get("rows"), list)
+        ):
+            errors.append(f"缺少 {as_of} 策略结果 {strategy_id}")
+            continue
+        for row in result["rows"]:
+            if isinstance(row, dict):
+                symbols.add(str(row.get("symbol") or "").strip().upper())
+
+    for entry in watchlist.list_symbols():
+        symbols.add(str(entry.get("symbol") or "").strip().upper())
+
+    extra = params.get("extra_symbols")
+    if isinstance(extra, (list, tuple)):
+        symbols.update(sym.strip().upper() for sym in extra if isinstance(sym, str))
+
+    return sorted(s for s in symbols if _is_a_share_stock_symbol(s)), tuple(errors)
+
+
+def build_pool_rows(
+    items: list[dict[str, Any]],
+    *,
+    server_time: dt_time,
+    collected_at: str,
+) -> list[dict[str, Any]]:
+    """纯函数：竞价接口 item 行 → 轨迹行 (保留全部竞价原生字段, 不做单位换算)。"""
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        symbol = str(item.get("thscode") or "").strip().upper()
+        if not symbol or not _is_a_share_stock_symbol(symbol):
+            continue
+        row: dict[str, Any] = {
+            "symbol": symbol,
+            "name": str(item.get("name") or "").strip() or None,
+            "time": server_time.strftime("%H:%M:%S"),
+            "collected_at": collected_at,
+        }
+        for f in _POOL_FLOAT_FIELDS:
+            row[f] = _to_finite_float(item.get(f))
+        if all(row[f] is None for f in ("auction_price", "auction_volume", "auction_unmatched")):
+            continue  # 无任何竞价信息量的行不落盘
+        rows.append(row)
+    rows.sort(key=lambda r: r["symbol"])
+    return rows
+
+
+class AuctionTrackPoolCollector(ExtCollector):
+    """候选池竞价原生轨迹采集器 (fuyao 竞价接口 stage=live, 每轮追加)。"""
+
+    label = "9:15-9:25 候选池竞价轨迹"
+    description = (
+        "竞价进行段每 30 秒经 fuyao 专用竞价接口 (stage=live) 轮询「上一交易日双池策略"
+        "成员 ∪ 自选 ∪ collector_params.extra_symbols 附加名单」的竞价原生字段"
+        "(含未匹配量), 每轮每票一行追加落盘; thscodes ≤100/请求自动分批"
+    )
+    default_mode = "timeseries"
+    default_fields = POOL_FIELDS
+    params_schema: ClassVar[Mapping[str, Any]] = {}
+
+    def collect(self, context: ExtCollectorContext) -> ExtCollectorResult:
+        from app.plugins.fuyao import client as fuyao_client
+        from app.plugins.fuyao.client import FuyaoError
+        from app.plugins.fuyao.provider import get_api_key
+
+        api_key = get_api_key()
+        if not api_key:
+            raise RuntimeError("fuyao API Key 未配置 (secrets.json / FUYAO_API_KEY), 无法采集竞价轨迹")
+
+        symbols, pool_errors = resolve_pool_symbols(context.data_dir, context.params, context.target_date)
+        if not symbols:
+            if pool_errors:
+                raise RuntimeError("；".join(pool_errors))
+            return ExtCollectorResult(rows=(), skipped_reason="双池、自选和附加名单均无 A 股正股")
+        # 每轮落一行名单日志: 9:27 分析端据此知道本轮轨迹覆盖了谁
+        logger.info(
+            "ext_auction_track_pool 本轮轮询名单 %d 只: %s",
+            len(symbols), ",".join(symbols),
+        )
+
+        rows: list[dict[str, Any]] = []
+        partial_errors: list[str] = []
+        skipped_batches: list[str] = []
+        now = cn_now()
+        collected_at = now.replace(microsecond=0).isoformat()
+        with contextlib.closing(fuyao_client.FuyaoClient(api_key=api_key)) as client:
+            for i in range(0, len(symbols), POOL_BATCH_SIZE):
+                batch = symbols[i:i + POOL_BATCH_SIZE]
+                if i:
+                    time.sleep(POOL_BATCH_INTERVAL_S)
+                try:
+                    data = client.auction_snapshot(batch, stage="live") or {}
+                except FuyaoError as e:
+                    partial_errors.append(f"批次 {batch[0]}~{batch[-1]}: {e}")
+                    continue
+                snapshot_at = _snapshot_at_cn(data.get("timestamp"))
+                if snapshot_at is None:
+                    partial_errors.append(f"批次 {batch[0]}~{batch[-1]}: 缺少有效时间戳")
+                    continue
+                if issue := _timestamp_issue(snapshot_at, context.target_date):
+                    skipped_batches.append(f"批次 {batch[0]}~{batch[-1]}: {issue}")
+                    continue
+                if snapshot_at.time() < TRACK_MATCH_END and data.get("data_status") == "final":
+                    skipped_batches.append(f"批次 {batch[0]}~{batch[-1]}: 撮合期间返回竞价终态")
+                    continue
+                requested = set(batch)
+                items = [
+                    item for item in (data.get("item") or [])
+                    if isinstance(item, dict) and str(item.get("thscode") or "").strip().upper() in requested
+                ]
+                batch_rows = build_pool_rows(items, server_time=snapshot_at.time(), collected_at=collected_at)
+                if not batch_rows:
+                    partial_errors.append(f"批次 {batch[0]}~{batch[-1]}: 无有效快照")
+                rows.extend(batch_rows)
+        if not rows:
+            if skipped_batches and not partial_errors:
+                return ExtCollectorResult(rows=(), skipped_reason="；".join(skipped_batches))
+            details = "；".join((*pool_errors, *partial_errors, *skipped_batches))
+            raise RuntimeError(f"竞价接口返回 0 行有效数据 (请求 {len(symbols)} 只)；{details}")
+        missing = len(symbols) - len({r["symbol"] for r in rows})
+        if missing:
+            partial_errors.append(f"竞价接口缺 {missing} 只有效快照")
+        return ExtCollectorResult(
+            rows=tuple(rows),
+            message=(
+                f"池轨迹 {len(rows)}/{len(symbols)} 只"
+                + (f" (缺 {missing})" if missing else "")
+                + f" @ {now.strftime('%H:%M:%S')}"
+            ),
+            allow_empty=False,
+            partial_errors=(*pool_errors, *partial_errors, *skipped_batches),
+            replace_partition=False,
+        )
+
+
+def build_default_pool_config() -> ExtConfig:
+    """构造默认关闭的候选池竞价轨迹扩展表配置。"""
+    return ExtConfig(
+        id=POOL_EXT_CONFIG_ID,
+        label="9:15-9:25 候选池竞价轨迹",
+        mode="timeseries",
+        description=(
+            "竞价进行段 09:15-09:25 每 30 秒经 fuyao 专用竞价接口 (stage=live) "
+            "轮询候选名单 (上一交易日双池策略成员∪自选∪附加名单) 的竞价原生字段轨迹 "
+            "(含未匹配量; auction_pct 等为百分数制), 每轮每票一行追加落盘; "
+            "不补录历史, 仅从启用后开始积累"
+        ),
+        fields=[ExtField(f["name"], f["dtype"], f["label"]) for f in POOL_FIELDS],
+        pull=PullConfig(
+            url="",
+            collector=POOL_COLLECTOR_ID,
+            enabled=False,
+            schedule_seconds=30,
+            schedule_trading_only=True,
+            time_window_start="09:15",
+            time_window_end="09:25",
+            time_field=TIME_FIELD,
+            granularity="intraday",
+            timeout_seconds=60,
+        ),
+    )
+
+
+def ensure_pool_config(data_dir: Path) -> ExtConfig:
+    """首次启动时写入默认关闭的池表配置；已存在时绝不覆盖用户配置。"""
+    store = ExtConfigStore(data_dir)
+    existing = store.get(POOL_EXT_CONFIG_ID)
+    if existing is not None:
+        return existing
+    config = build_default_pool_config()
+    try:
+        store.create(config)
+    except FileExistsError:
+        return store.get(POOL_EXT_CONFIG_ID) or config
+    return config
+
+
+def setup(registrar: BackendExtensionRegistrar) -> None:
+    registrar.register_ext_collector(COLLECTOR_ID, AuctionTrackCollector())
+    registrar.register_ext_collector(POOL_COLLECTOR_ID, AuctionTrackPoolCollector())
+
+
+def startup(context: ExtensionContext) -> None:
+    ensure_auction_track_config(context.data_dir)
+    ensure_pool_config(context.data_dir)
