@@ -1,6 +1,6 @@
 """9:15-9:25 竞价轨迹采集扩展 (识别集合竞价走势真假的原始轨迹留存)。
 
-两张表互补 (2026-12-09 owner 拍板双表并行):
+三张表互补 (fuyao 双表 2026-12-09 owner 拍板并行; eltdx 过程表 2026-12-10 owner 批准投产):
 
 - ``ext_auction_track``: 全市场快照轨迹 — ``get_realtime_stocks()`` 每 30 秒
   一轮, 每轮每票一行**追加**落盘 (``time_field`` 日内多盘语义, 按
@@ -11,6 +11,11 @@
   collector_params 附加名单」, 字段竞价原生 (含未匹配量
   ``auction_unmatched``, 诱多/诱空判定的盘口维度), thscodes ≤100/请求分批
   不截断。9:27 分析端先读本表, 缺票回退全市场表。
+- ``ext_auction_process``: 竞价过程全量 — 交易日 09:26 一次性经本机
+  eltdx-gateway (通达信 0x056A) 拉同款候选名单每票完整 09:15-09:25 秒级
+  过程 (指示价/虚拟匹配量/未匹配量及方向) + 09:25 正式撮合行, 逐笔落盘。
+  fuyao 末笔 39.8% 与开盘偏差>0.5% (审计 2026-12-10), 本表为权威过程源;
+  fuyao 双表保留对照。
 
 公共纪律:
 - 9:15-9:20 可撤单段照存: 撤单造成的假拉升/假下杀本身就是分析素材,
@@ -27,6 +32,7 @@ import json
 import logging
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
@@ -534,11 +540,318 @@ def ensure_pool_config(data_dir: Path) -> ExtConfig:
     return config
 
 
+# ---------------------------------------------------------------------------
+# 竞价过程全量 (eltdx gateway 0x056A + 09:25 正式撮合, 9:26 一次性)
+# ---------------------------------------------------------------------------
+
+# 评估报告: docs/eltdx竞价过程数据源评估 (panwatch 仓 auction-port 分支)。
+# 0x056A 一次请求返回单标的完整 9:15-9:25 秒级过程 (含匹配量/未匹配量/方向),
+# 不是增量流 — 无需盘中轮询, 9:26 一次性拉即可 (fuyao 双表保留对照)。
+PROCESS_COLLECTOR_ID = "auction_track.process_926"
+PROCESS_EXT_CONFIG_ID = "ext_auction_process"
+
+# gateway 为本机 systemd 服务 (eltdx-gateway.service, 127.0.0.1:8001)。
+PROCESS_GATEWAY_URL = "http://127.0.0.1:8001/rpc"
+PROCESS_WORKERS = 4            # 30-40 只 4 线程实测 ~0.7s, 富余极大
+PROCESS_DEADLINE_S = 25.0      # 9:26:25 截止, 给 9:27 名单留余量; 超时名单降级注明
+PROCESS_REQUEST_TIMEOUT_S = 6.0
+
+# 过程点窗口 [09:15:00, 09:25:00): 撮合时刻后的点仍是虚撮合快照 (SDK 文档),
+# 正式终态由 09:25:00 撮合行表达, 两类行不重叠 (time_field 去重键安全)。
+PROCESS_WINDOW_START_S = 9 * 3600 + 15 * 60   # 33300
+PROCESS_WINDOW_END_S = 9 * 3600 + 25 * 60     # 33900 = 09:25:00
+MATCH_ROW_TIME = "09:25:00"
+
+PROCESS_FIELDS: tuple[dict[str, str], ...] = (
+    {"name": "symbol", "dtype": "string", "label": "代码"},
+    {"name": "time", "dtype": "string", "label": "时刻(过程逐笔/09:25:00撮合)"},
+    {"name": "kind", "dtype": "string", "label": "行类型(process/match)"},
+    {"name": "price", "dtype": "float", "label": "价格(元,过程=指示价,match=开盘价)"},
+    {"name": "matched_volume", "dtype": "float", "label": "匹配量(手,match=竞价总量)"},
+    {"name": "unmatched_volume", "dtype": "float", "label": "未匹配量(手)"},
+    {"name": "unmatched_dir", "dtype": "float", "label": "未匹配方向(-1卖盘过剩/+1买盘过剩/0平衡)"},
+    {"name": "order_count", "dtype": "float", "label": "撮合订单数(match行)"},
+    {"name": "collected_at", "dtype": "string", "label": "采集时间"},
+)
+
+
+def _to_tdx_code(symbol: str) -> str | None:
+    """内部符号 → eltdx 代码 (000001.SZ → sz000001); 非法输入返回 None。"""
+    code = str(symbol or "").strip().upper()
+    if "." in code:
+        code, _, ex = code.rpartition(".")
+    elif len(code) == 6 and code.isdigit():
+        ex = "SH" if code.startswith(("60", "68")) else "SZ"
+    else:
+        return None
+    if len(code) == 6 and code.isdigit() and ex in ("SH", "SZ", "BJ"):
+        return f"{ex.lower()}{code}"
+    return None
+
+
+def _milli_price(payload: dict[str, Any]) -> float | None:
+    """优先 price_milli/1000 (协议整值, 无 f32 噪声), 缺失回退 price 字段。"""
+    milli = _to_finite_float(payload.get("price_milli"))
+    if milli is not None and milli > 0:
+        return milli / 1000.0
+    return _to_finite_float(payload.get("price"))
+
+
+def build_process_rows(
+    series_payload: dict[str, Any] | None,
+    match_payload: dict[str, Any] | None,
+    *,
+    symbol: str,
+    collected_at: str,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """纯函数：eltdx series + opening_match 返回 → 过程/撮合行 (不联网)。
+
+    - 过程行只留 [09:15:00, 09:25:00) 的点; 之后的虚撮合点与尾盘段丢弃并计数。
+    - 撮合行缺失不伪装 (该票少一行 match, 供分析端识别「撮合未到」)。
+    - 价无量/量无价的点无信息量, 跳过。
+    """
+    rows: list[dict[str, Any]] = []
+    dropped_window = 0
+    skipped_invalid = 0
+    points = (series_payload or {}).get("points") or []
+    if not isinstance(points, list):
+        points = []
+    for point in points:
+        if not isinstance(point, dict):
+            skipped_invalid += 1
+            continue
+        ts = _to_finite_float(point.get("time_seconds"))
+        if ts is None:
+            skipped_invalid += 1
+            continue
+        ts_int = int(ts)
+        if not PROCESS_WINDOW_START_S <= ts_int < PROCESS_WINDOW_END_S:
+            dropped_window += 1
+            continue
+        price = _milli_price(point)
+        matched = _to_finite_float(point.get("matched_volume"))
+        unmatched = _to_finite_float(point.get("unmatched_volume"))
+        if price is None and matched is None:
+            skipped_invalid += 1
+            continue
+        rows.append({
+            "symbol": symbol,
+            "time": str(point.get("time_label") or "").strip() or f"{ts_int // 3600:02d}:{ts_int // 60 % 60:02d}:{ts_int % 60:02d}",
+            "kind": "process",
+            "price": price,
+            "matched_volume": matched,
+            "unmatched_volume": unmatched,
+            "unmatched_dir": _to_finite_float(point.get("unmatched_direction_raw")),
+            "order_count": None,
+            "collected_at": collected_at,
+        })
+    match_row = _build_match_row(match_payload, symbol=symbol, collected_at=collected_at)
+    if match_row is not None:
+        rows.append(match_row)
+    stats = {
+        "process_rows": len(rows) - (1 if match_row else 0),
+        "dropped_window": dropped_window,
+        "skipped_invalid": skipped_invalid,
+        "match_rows": 1 if match_row else 0,
+    }
+    return rows, stats
+
+
+def _build_match_row(
+    match_payload: dict[str, Any] | None, *, symbol: str, collected_at: str,
+) -> dict[str, Any] | None:
+    """09:25 正式撮合行; 返回 None = 撮合未到 (独立状态, 不伪造)。"""
+    if not isinstance(match_payload, dict):
+        return None
+    price = _milli_price(match_payload)
+    volume = _to_finite_float(match_payload.get("volume"))
+    if price is None and volume is None:
+        return None
+    return {
+        "symbol": symbol,
+        "time": MATCH_ROW_TIME,
+        "kind": "match",
+        "price": price,
+        "matched_volume": volume,
+        "unmatched_volume": None,
+        "unmatched_dir": None,
+        "order_count": _to_finite_float(match_payload.get("order_count")),
+        "collected_at": collected_at,
+    }
+
+
+def eltdx_gateway_rpc(client: Any, method: str, params: dict[str, Any]) -> Any:
+    """eltdx-gateway /rpc 调用; 解包 {ok, result}, 失败抛 RuntimeError。
+
+    注意: gateway 对 helpers.* 的 kwargs 传参有缺陷 (返回全 None), 本采集器
+    只用原子方法 auctions.series / trades.opening_match_today (实测 dict 传参正常)。
+    """
+    resp = client.post("", json={"method": method, "params": params})
+    resp.raise_for_status()
+    body = resp.json()
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        raise RuntimeError(f"gateway {method} 返回失败: {body.get('error') if isinstance(body, dict) else body}")
+    return body.get("result")
+
+
+def _fetch_process_one(client: Any, symbol: str, collected_at: str) -> list[dict[str, Any]]:
+    """单标的: auctions.series (0x056A 完整过程) + trades.opening_match_today。"""
+    tdx = _to_tdx_code(symbol)
+    if tdx is None:
+        raise RuntimeError(f"无法转 eltdx 代码: {symbol}")
+    series = eltdx_gateway_rpc(client, "auctions.series", {"code": tdx}) or {}
+    match = None
+    try:
+        match = eltdx_gateway_rpc(client, "trades.opening_match_today", {"code": tdx})
+    except Exception as e:  # 撮合未到是独立状态: 过程行照写, 撮合行缺失
+        logger.warning("ext_auction_process %s 撮合查询失败: %s", symbol, e)
+    rows, _stats = build_process_rows(series, match, symbol=symbol, collected_at=collected_at)
+    if not rows:
+        raise RuntimeError(f"{symbol}: 0 行 (series {len(series.get('points') or [])} 点, match={'有' if match else '无'})")
+    return rows
+
+
+class AuctionProcessCollector(ExtCollector):
+    """9:26 竞价过程一次性采集器 (eltdx 0x056A + 09:25 撮合, 逐笔落盘)。"""
+
+    label = "9:26 竞价过程全量"
+    description = (
+        "交易日 09:26 一次性经本机 eltdx-gateway (0x056A) 拉取候选名单 "
+        "(与 ext_auction_track_pool 同源: 双池快照∪策略缓存∪自选∪附加) 每票完整 "
+        "09:15-09:25 秒级竞价过程 (指示价/虚拟匹配量/未匹配量及方向) + "
+        "09:25 正式撮合行; 过程逐笔一行, 幂等重拉 (同 symbol+time 去重覆盖)"
+    )
+    default_mode = "timeseries"
+    default_fields = PROCESS_FIELDS
+    params_schema: ClassVar[Mapping[str, Any]] = {
+        "gateway_url": {
+            "type": "string",
+            "label": "eltdx-gateway /rpc 地址",
+            "default": PROCESS_GATEWAY_URL,
+        },
+        # pool_state_json / extra_symbols 由 resolve_pool_symbols 读取, 同池表
+    }
+
+    def collect(self, context: ExtCollectorContext) -> ExtCollectorResult:
+        import httpx
+
+        symbols, pool_errors = resolve_pool_symbols(context.data_dir, context.params, context.target_date)
+        if not symbols:
+            if pool_errors:
+                raise RuntimeError("；".join(pool_errors))
+            return ExtCollectorResult(rows=(), skipped_reason="双池、自选和附加名单均无 A 股正股")
+        logger.info("ext_auction_process 本轮采集名单 %d 只: %s", len(symbols), ",".join(symbols))
+
+        gateway_url = PROCESS_GATEWAY_URL
+        if isinstance(context.params.get("gateway_url"), str) and context.params["gateway_url"].strip():
+            gateway_url = context.params["gateway_url"].strip()
+
+        now = cn_now()
+        collected_at = now.replace(microsecond=0).isoformat()
+        started = time.monotonic()
+        rows: list[dict[str, Any]] = []
+        failures: list[str] = []
+        timed_out: list[str] = []
+
+        def worker(sym: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+            if time.monotonic() - started > PROCESS_DEADLINE_S:
+                return sym, None, None  # 超时降级: 不再发起新请求
+            try:
+                return sym, _fetch_process_one(client, sym, collected_at), None
+            except Exception as e:
+                return sym, None, f"{e.__class__.__name__}: {e}"
+
+        with httpx.Client(
+            base_url=gateway_url, timeout=PROCESS_REQUEST_TIMEOUT_S,
+            headers={"Content-Type": "application/json"},
+        ) as client:
+            with ThreadPoolExecutor(max_workers=PROCESS_WORKERS) as ex:
+                for sym, got, err in ex.map(worker, symbols):
+                    if err is not None:
+                        failures.append(f"{sym}: {err}")
+                    elif got is None:
+                        timed_out.append(sym)
+                    else:
+                        rows.extend(got)
+        elapsed = time.monotonic() - started
+
+        if not rows:
+            details = "；".join((*pool_errors, *failures))
+            extra = f"；超时降级 {len(timed_out)} 只" if timed_out else ""
+            raise RuntimeError(f"竞价过程 0 行有效数据 (请求 {len(symbols)} 只, 耗时 {elapsed:.1f}s){extra}；{details}")
+
+        partial_errors = list(pool_errors)
+        if failures:
+            partial_errors.append(f"eltdx 过程拉取失败 {len(failures)} 只: " + "；".join(failures[:5]) + ("…" if len(failures) > 5 else ""))
+        if timed_out:
+            partial_errors.append(f"9:26:25 截止未拉取 (降级): {','.join(timed_out)}")
+        got_symbols = {r["symbol"] for r in rows}
+        missing = [s for s in symbols if s not in got_symbols]
+        if missing:
+            partial_errors.append(f"缺 {len(missing)} 只有效数据: {','.join(missing[:10])}")
+        n_match = sum(1 for r in rows if r["kind"] == "match")
+        return ExtCollectorResult(
+            rows=tuple(rows),
+            message=(
+                f"竞价过程 {len(rows) - n_match} 逐笔 + 撮合 {n_match}/{len(symbols)} 只"
+                + (f" (失败 {len(failures)}" + (f", 超时 {len(timed_out)}" if timed_out else "") + ")")
+                + f" @ {now.strftime('%H:%M:%S')} 耗时 {elapsed:.1f}s"
+            ),
+            allow_empty=False,
+            partial_errors=tuple(partial_errors),
+            replace_partition=False,
+        )
+
+
+def build_default_process_config() -> ExtConfig:
+    """构造默认关闭的竞价过程表配置 (schedule_time 固定时刻一次性, 非轮询)。"""
+    return ExtConfig(
+        id=PROCESS_EXT_CONFIG_ID,
+        label="9:26 竞价过程全量",
+        mode="timeseries",
+        description=(
+            "交易日 09:26 一次性 (补拉窗口至 09:30) 经本机 eltdx-gateway 拉取候选名单 "
+            "每票完整 09:15-09:25 秒级竞价过程 (0x056A: 指示价/虚拟匹配量/未匹配量及方向, "
+            "unmatched_dir -1=卖盘过剩 +1=买盘过剩) 与 09:25 正式撮合 (价/量/订单数); "
+            "过程逐笔一行 kind=process, 撮合行 kind=match (time=09:25:00); "
+            "fuyao 双表 (ext_auction_track/_pool) 保留作对照"
+        ),
+        fields=[ExtField(f["name"], f["dtype"], f["label"]) for f in PROCESS_FIELDS],
+        pull=PullConfig(
+            url="",
+            collector=PROCESS_COLLECTOR_ID,
+            enabled=False,
+            schedule_time="09:26",
+            schedule_trading_only=True,
+            time_window_end="09:30",
+            time_field=TIME_FIELD,
+            granularity="intraday",
+            timeout_seconds=60,
+        ),
+    )
+
+
+def ensure_process_config(data_dir: Path) -> ExtConfig:
+    """首次启动时写入默认关闭的竞价过程表配置；已存在时绝不覆盖用户配置。"""
+    store = ExtConfigStore(data_dir)
+    existing = store.get(PROCESS_EXT_CONFIG_ID)
+    if existing is not None:
+        return existing
+    config = build_default_process_config()
+    try:
+        store.create(config)
+    except FileExistsError:
+        return store.get(PROCESS_EXT_CONFIG_ID) or config
+    return config
+
+
 def setup(registrar: BackendExtensionRegistrar) -> None:
     registrar.register_ext_collector(COLLECTOR_ID, AuctionTrackCollector())
     registrar.register_ext_collector(POOL_COLLECTOR_ID, AuctionTrackPoolCollector())
+    registrar.register_ext_collector(PROCESS_COLLECTOR_ID, AuctionProcessCollector())
 
 
 def startup(context: ExtensionContext) -> None:
     ensure_auction_track_config(context.data_dir)
     ensure_pool_config(context.data_dir)
+    ensure_process_config(context.data_dir)
