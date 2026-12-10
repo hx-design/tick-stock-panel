@@ -40,6 +40,7 @@ from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services.key_level_monitor import KeyLevelMonitor, format_key_level_message
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
 
@@ -350,6 +351,8 @@ class QuoteService:
         # prev 不早于本时段开盘时计算
         self._volume_delta: dict[str, tuple[float, float]] = {}
         self._volume_delta_span_s: float = 0.0
+        # 关键位边沿监控 (9:27 竞价名单 key_levels.json): 独立检查器, 不进规则引擎
+        self._key_level_monitor = KeyLevelMonitor()
         self._etf_history_cache: tuple[tuple, pl.DataFrame] | None = None
         from app.services.quote_demand import QuoteDemand
         self._quote_demand = QuoteDemand()
@@ -1146,6 +1149,8 @@ class QuoteService:
 
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
+        # 关键位边沿检查 (9:27 名单) → 飞书推送
+        self._check_key_levels(stock_records)
 
         # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
         daily_df = self._build_daily(stock_records)
@@ -1887,6 +1892,36 @@ class QuoteService:
 
         self._prev_stock_volume = cur
         self._prev_volume_fetched_at = fetched_at_ms
+
+    def _check_key_levels(self, stock_records: list[dict]) -> None:
+        """关键位边沿检查 → 飞书推送 (复用监控告警的 webhook 线程池与凭据)。
+
+        - 检查本身是纯计算 (快照内几百只票 × 几个价位), 留在取数锁内;
+          飞书 HTTP 投递提交到 _WEBHOOK_EXECUTOR, 失败由 send_feishu 记 WARNING,
+          绝不阻塞行情循环 (send_feishu 自带退避重试)
+        - 分钟放量确认: 分钟数据新鲜度未过验收, 本次不接 (见 key_level_monitor 尾注)
+        """
+        try:
+            mon = getattr(self, "_key_level_monitor", None)
+            if mon is None:  # 测试用 __new__ 构造的最小实例
+                return
+            events = mon.check(stock_records)
+            if not events:
+                return
+            from app.services import preferences, webhook_adapter
+
+            url = preferences.get_feishu_webhook_url()
+            if not url:
+                logger.info("关键位提醒 skipped: feishu webhook not configured")
+                return
+            secret = preferences.get_feishu_webhook_secret()
+            for ev in events:
+                _WEBHOOK_EXECUTOR.submit(
+                    webhook_adapter.send_feishu, url, "", format_key_level_message(ev), secret
+                )
+            logger.info("关键位触发 %d 条, 已提交飞书投递", len(events))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("关键位检查异常 (不影响行情主流程): %s", e)
 
     def _inject_volume_delta(self, enriched_today: pl.DataFrame) -> pl.DataFrame:
         """把最近一轮快照差值作为临时列注入 enriched 副本。
