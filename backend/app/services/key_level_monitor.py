@@ -13,6 +13,10 @@ dir: above=关注上穿(站上该价), below=关注下穿(跌破该价)。
 - 边沿触发: 上一 tick 在关注位一侧、本 tick 穿越到另一侧才报 (首轮只建基准)
 - 去重: (symbol, price, dir) 当天只报一次, 反复穿越只报首次
 - 热加载: 文件 mtime 变化即重读; date 非当日整份忽略; 重载不清去重状态
+- 动态位 (2026-12-10 加, PanWatch 退役承接): 对名单内每票自动附加
+  VWAP(分时均价) 与日内高点/低点 三类, 不写进 key_levels.json (监控端自算);
+  每类穿越当天只报首次。MA55 等慢均线不做 —— 业内调研: 日内权重低,
+  短线日级的 MA5 已由 9:27 静态位覆盖。
 - 投递: 由 quote_service 侧复用 _WEBHOOK_EXECUTOR + 飞书 webhook (与监控告警同链路)
 """
 from __future__ import annotations
@@ -38,6 +42,7 @@ def format_key_level_message(ev: dict) -> str:
     """触发消息: 价格与数据时间必须来自行情快照, 不杜撰。
 
     例: 【关键位】天元智能(603273) 14.25 上穿 昨低14.14（数据时间 10:32:05）
+        【关键位·动态】天元智能(603273) 14.50 上穿 分时均价14.49（数据时间 10:32:05）
     """
     arrow = "上穿" if ev["dir"] == "above" else "下穿"
     ts_ms = ev.get("timestamp")
@@ -47,7 +52,8 @@ def format_key_level_message(ev: dict) -> str:
     else:
         time_tail = ""
     label = f"{ev['label']}{ev['level']:g}" if ev.get("label") else f"{ev['level']:g}"
-    return f"【关键位】{ev['name']}({ev['symbol']}) {ev['price']:.2f} {arrow} {label}{time_tail}"
+    prefix = "【关键位·动态】" if ev.get("kind") == "dynamic" else "【关键位】"
+    return f"{prefix}{ev['name']}({ev['symbol']}) {ev['price']:.2f} {arrow} {label}{time_tail}"
 
 
 class KeyLevelMonitor:
@@ -60,7 +66,9 @@ class KeyLevelMonitor:
         self._levels: dict[str, dict] = {}
         self._date: str = ""
         self._prev: dict[str, float] = {}  # symbol → 上轮现价 (穿越基准)
+        self._prev_ext: dict[str, tuple[float, float]] = {}  # symbol → 上轮 (日内高, 日内低)
         self._fired: set[tuple[str, float, str]] = set()
+        self._fired_dyn: set[tuple[str, str, str]] = set()  # (symbol, 类别, dir)
 
     def _reload_if_changed(self) -> None:
         """mtime 变化即重读; 失败保留上次名单 (取不到 ≠ 无名单)。"""
@@ -103,7 +111,9 @@ class KeyLevelMonitor:
         if self._date != today:  # 跨日 (服务跨天常驻) 清基准与去重
             self._date = today
             self._prev = {}
+            self._prev_ext = {}
             self._fired = set()
+            self._fired_dyn = set()
 
         events: list[dict] = []
         for r in stock_records:
@@ -117,7 +127,11 @@ class KeyLevelMonitor:
                 continue
             cur = float(cur)
             prev = self._prev.get(sym)
+            prev_ext = self._prev_ext.get(sym)  # 先取上轮基准, 下面才更新
             self._prev[sym] = cur
+            hi, lo = r.get("high"), r.get("low")
+            if isinstance(hi, (int, float)) and isinstance(lo, (int, float)):
+                self._prev_ext[sym] = (float(hi), float(lo))  # 基准首轮也要建 (continue 之前)
             if prev is None:
                 continue  # 首轮只建基准, 不判穿越
             for lv in info.get("levels") or []:
@@ -141,7 +155,56 @@ class KeyLevelMonitor:
                         "dir": direction,
                         "timestamp": r.get("timestamp"),
                     })
+            self._check_dynamic(sym, info, r, prev, prev_ext, cur, events)
         return events
+
+    def _check_dynamic(
+        self, sym: str, info: dict, r: dict, prev: float,
+        prev_ext: tuple[float, float] | None, cur: float, events: list[dict],
+    ) -> None:
+        """动态位: VWAP(分时均价) 与日内高低 — 名单内每票自动附加, 当日每类只报首次。
+
+        - VWAP = 当日累计成交额 ÷ (累计成交量[手] × 100), 快照字段直接算;
+          边沿判定与静态位同式 (above: prev <= vwap < cur)。
+        - 日内高低取**上一轮**快照的当日 high/low —— 本轮 high 已含现价,
+          拿它判"上穿"恒不成立; 现价创出上轮高低之外即突破/跌破。
+        - volume/amount/high/low 缺失时跳过对应检查 (无价位可判, 不杜撰)。
+        """
+        name = info.get("name") or sym
+        ts = r.get("timestamp")
+
+        vol, amt = r.get("volume"), r.get("amount")
+        if isinstance(vol, (int, float)) and isinstance(amt, (int, float)) and vol > 0 and amt > 0:
+            vwap = float(amt) / (float(vol) * 100.0)
+            for d, crossed in (
+                ("above", prev <= vwap < cur),   # 上穿分时均价 (回到均价上方)
+                ("below", prev >= vwap > cur),   # 下穿分时均价 (跌破均价支撑)
+            ):
+                if crossed and (sym, "vwap", d) not in self._fired_dyn:
+                    self._fired_dyn.add((sym, "vwap", d))
+                    events.append({
+                        "symbol": sym, "name": name, "price": cur,
+                        "level": round(vwap, 2), "label": "分时均价", "dir": d,
+                        "timestamp": ts, "kind": "dynamic",
+                    })
+
+        if prev_ext is None:
+            return
+        ph, pl = prev_ext
+        if cur > ph and (sym, "high", "above") not in self._fired_dyn:
+            self._fired_dyn.add((sym, "high", "above"))
+            events.append({
+                "symbol": sym, "name": name, "price": cur,
+                "level": ph, "label": "日内高点", "dir": "above",
+                "timestamp": ts, "kind": "dynamic",
+            })
+        if cur < pl and (sym, "low", "below") not in self._fired_dyn:
+            self._fired_dyn.add((sym, "low", "below"))
+            events.append({
+                "symbol": sym, "name": name, "price": cur,
+                "level": pl, "label": "日内低点", "dir": "below",
+                "timestamp": ts, "kind": "dynamic",
+            })
 
 # 分钟放量确认: 分钟数据新鲜度未过验收, 本次不接。
 # 接入点在 check() 返回事件之后、飞书投递之前 (quote_service._check_key_levels),

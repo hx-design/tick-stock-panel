@@ -504,3 +504,72 @@ def arena_batch_create(request: Request, body: ArenaBatchModel):
 
     paper_watch.sync_from_state(request.app.state, data_dir)  # 绑定即评估
     return {"created": created}
+
+
+# ── 实盘账本 (live) — PanWatch 退役后的真钱记账入口, 不走模拟撮合 ──
+class LiveFillModel(BaseModel):
+    symbol: str                   # 裸码或带后缀
+    side: str                     # buy / sell
+    qty: int
+    price: float
+    traded_at: str                # 成交时刻, 必填不许猜 ('HH:MM[:SS]' 或完整时间)
+    trade_date: str | None = None # 缺省取 traded_at 的日期
+    fees: dict | None = None      # {commission, stamp, transfer}; 缺省按 PanWatch 费率现算
+    source: str = "api"           # api / backfill / reconcile / ocr
+    kind: str = ""                # new / add / trim / close / T ...
+    t_role: str | None = None
+    note: str = ""
+    dry_run: bool = False         # 只校验试算不写盘 (切换验收用)
+
+
+class LiveCashModel(BaseModel):
+    amount: float                 # 正=入金, 负=出金/冲销
+    reason: str                   # 必填: 空名目事后无法判断性质
+    at: str | None = None
+    kind: str = ""                # seed / deposit / withdraw / correction / internal
+    note: str = ""
+
+
+@router.post("/live/fill")
+def live_fill(request: Request, body: LiveFillModel):
+    """记一笔实盘成交 (append-only 台账 + 快照重算; 幂等拒重 409)。"""
+    from app.strategy import live_ledger
+
+    try:
+        out = live_ledger.append_fill(_data_dir(request), **body.model_dump())
+    except live_ledger.DuplicateFillError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True, **out}
+
+
+@router.post("/live/cash")
+def live_cash(request: Request, body: LiveCashModel):
+    """记一笔资金调整 (入金/出金/冲销)。"""
+    from app.strategy import live_ledger
+
+    try:
+        out = live_ledger.append_cash_adjustment(_data_dir(request), **body.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True, **out}
+
+
+@router.get("/live/snapshot")
+def live_snapshot(request: Request):
+    """持仓+资金快照 (14:40 守卫 / ths 同步等消费方直读; 缺文件时现算补齐)。"""
+    from app.strategy import live_ledger
+
+    return {"snapshot": live_ledger.read_snapshot(_data_dir(request))}
+
+
+@router.get("/live/fills")
+def live_fills(request: Request, limit: int = Query(50, ge=1, le=1000), trade_date: str | None = None):
+    """成交台账 (倒序尾部; 复盘会话用)。"""
+    from app.strategy import live_ledger
+
+    fills = live_ledger.load_fills(_data_dir(request))
+    if trade_date:
+        fills = [f for f in fills if f.get("trade_date") == trade_date]
+    return {"total": len(fills), "fills": fills[-limit:][::-1]}

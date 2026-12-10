@@ -152,3 +152,91 @@ def test_missing_file_and_missing_symbol(tmp_path):
     mon = KeyLevelMonitor(path=f, clock=_clock())
     mon.check([{"symbol": "999999", "last_price": 15.20, "timestamp": 1}])  # 不在名单
     assert mon.check([{"symbol": "999999", "last_price": 15.30, "timestamp": 1}]) == []
+
+
+# ── 动态位 (VWAP / 日内高低) ────────────────────────────
+def _drec(price, ts_ms=1765903205000, volume=None, amount=None, high=None, low=None):
+    """带动态位字段的快照行 (volume 单位=手, amount 单位=元)。"""
+    r = {"symbol": "603273", "last_price": price, "timestamp": ts_ms}
+    if volume is not None:
+        r["volume"] = volume
+    if amount is not None:
+        r["amount"] = amount
+    if high is not None:
+        r["high"] = high
+    if low is not None:
+        r["low"] = low
+    return r
+
+
+def test_dynamic_vwap_crossing_fires_once_per_direction(tmp_path):
+    f = tmp_path / "key_levels.json"
+    _write(f)
+    mon = KeyLevelMonitor(path=f, clock=_clock())
+    # VWAP = 2_000_000 / (10_000×100) = 20.00
+    mon.check([_drec(19.80, volume=10_000, amount=20_000_000)])   # 首轮只建基准
+    evs = mon.check([_drec(20.10, volume=10_100, amount=20_200_000)])
+    assert len(evs) == 1 and evs[0]["kind"] == "dynamic"
+    assert evs[0]["label"] == "分时均价" and evs[0]["dir"] == "above"
+    assert evs[0]["level"] == 20.0
+    assert mon.check([_drec(20.30, volume=10_200, amount=20_400_000)]) == []  # 已报过去重
+    # 反向: 下穿 VWAP 单独再报一次 (每类首次穿越各一次)
+    evs = mon.check([_drec(19.90, volume=10_300, amount=20_600_000)])
+    assert len(evs) == 1 and evs[0]["dir"] == "below" and evs[0]["label"] == "分时均价"
+
+
+def test_dynamic_vwap_requires_volume_amount(tmp_path):
+    f = tmp_path / "key_levels.json"
+    _write(f)
+    mon = KeyLevelMonitor(path=f, clock=_clock())
+    mon.check([_drec(19.80)])                       # 缺 volume/amount → 无 VWAP
+    assert mon.check([_drec(20.50)]) == []          # 静态位之上但动态位无从判, 不报
+
+
+def test_dynamic_high_low_break(tmp_path):
+    f = tmp_path / "key_levels.json"
+    _write(f)
+    mon = KeyLevelMonitor(path=f, clock=_clock())
+    mon.check([_drec(14.00, high=14.50, low=13.80)])           # 基准: 高14.50 低13.80
+    evs = mon.check([_drec(14.60, high=14.60, low=13.80)])     # 突破上轮日内高
+    assert len(evs) == 1 and evs[0]["label"] == "日内高点" and evs[0]["dir"] == "above"
+    assert evs[0]["level"] == 14.5
+    assert mon.check([_drec(14.90, high=14.90, low=13.80)]) == []  # 新高反复只报首次
+    evs = mon.check([_drec(13.70, high=14.90, low=13.70)])     # 跌破上轮日内低 (同时穿静态昨低)
+    dyn = [e for e in evs if e.get("kind") == "dynamic"]
+    assert len(dyn) == 1 and dyn[0]["label"] == "日内低点" and dyn[0]["dir"] == "below"
+    assert dyn[0]["level"] == 13.8
+    assert any(e.get("kind") is None and e["level"] == 14.14 for e in evs)  # 静态位照常
+
+
+def test_dynamic_dedup_resets_next_day_and_static_untouched(tmp_path):
+    f = tmp_path / "key_levels.json"
+    _write(f)
+    mon = KeyLevelMonitor(path=f, clock=lambda: datetime(2026, 12, 11, 10, 0, 0, tzinfo=CN_TZ))
+    mon.check([_drec(20.10, volume=10_000, amount=20_000_000, high=20.20, low=19.90)])
+    evs = mon.check([_drec(20.30, volume=10_000, amount=20_000_000, high=20.30, low=19.90)])
+    assert len(evs) == 1 and evs[0]["label"] == "日内高点"
+    # 次日: 基准与去重清空, 高点可再报
+    _write(f, date="2026-12-12")
+    import os
+    st = f.stat()
+    os.utime(f, (st.st_atime + 10, st.st_mtime + 10))
+    mon2 = KeyLevelMonitor(path=f, clock=lambda: datetime(2026, 12, 12, 10, 0, 0, tzinfo=CN_TZ))
+    mon2.check([_drec(20.10, volume=10_000, amount=20_000_000, high=20.20, low=19.90)])
+    evs = mon2.check([_drec(20.30, volume=10_000, amount=20_000_000, high=20.30, low=19.90)])
+    assert len(evs) == 1 and evs[0]["label"] == "日内高点"
+
+
+def test_dynamic_message_format():
+    msg = format_key_level_message({
+        "symbol": "603273", "name": "天元智能", "price": 14.50,
+        "level": 14.49, "label": "分时均价", "dir": "above",
+        "timestamp": None, "kind": "dynamic",
+    })
+    assert msg == "【关键位·动态】天元智能(603273) 14.50 上穿 分时均价14.49"
+    msg2 = format_key_level_message({
+        "symbol": "603273", "name": "天元智能", "price": 14.90,
+        "level": 14.5, "label": "日内高点", "dir": "above",
+        "timestamp": None, "kind": "dynamic",
+    })
+    assert msg2 == "【关键位·动态】天元智能(603273) 14.90 上穿 日内高点14.5"
