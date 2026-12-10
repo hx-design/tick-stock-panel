@@ -9,7 +9,7 @@ fuyao 两表在交易日北京时间 09:15 至 09:25 每 30 秒拉取，按日�
 fuyao 末笔是 09:24:5x 指示价，39.8% 的票与实际开盘偏差 >0.5%（审计 2026-12-10），形态判读不可靠。本表为权威过程源（owner 2026-12-10 批准投产，eltdx Research-Only 许可灰度已知悉）：
 
 - **调度**：交易日 09:26 一次性（`schedule_time`，非轮询），补拉窗口至 09:30；重启安全（当日已拉不重复），过窗跳过当日。失败当日可经 `POST /api/ext-data/ext_auction_process/pull/run` 手动补拉（重拉幂等）。
-- **数据源**：本机 eltdx-gateway（systemd `eltdx-gateway.service`，`127.0.0.1:8001`，`collector_params.gateway_url` 可覆盖）。只用原子方法 `auctions.series`（0x056A 完整过程）与 `trades.opening_match_today`（09:25 正式撮合）——gateway 对 `helpers.*` 的 kwargs 传参有缺陷，勿用聚合方法。
+- **数据源**：数据源标准路由（设置 → 数据源 → 竞价过程，preferences `auction_process_data_provider`，当前 `eltdx_rpc` 插件 → 本机 eltdx-gateway `127.0.0.1:8001`，与 `/api/auction/process` 同一条路由；原 `collector_params.gateway_url` 参数已随直连切换移除，生产配置无需清理——`collector_params` 为空）。过程点窗口与撮合行口径由 provider 侧负责；无可用源 fail-closed（对齐 API 503 语义）。
 - **名单**：与池表同源（`resolve_pool_symbols`：双池快照∪策略缓存∪自选∪附加）。
 - **行粒度**：过程逐笔一行（`kind=process`，`time` 为秒级 `HH:MM:SS`，仅 [09:15:00, 09:25:00) 窗口，撮合时刻后的虚撮合点与尾盘段丢弃）；正式撮合一票一行（`kind=match`，`time=09:25:00`）。字段：`price`（元，`price_milli/1000`）、`matched_volume`（手）、`unmatched_volume`（手）、`unmatched_dir`（-1 卖盘过剩 / +1 买盘过剩 / 0 平衡）、`order_count`（match 行撮合订单数）。
 - **时限**：4 线程并发，9:26:25 截止（给 9:27 名单留余量）；超时名单降级进 `partial_errors` 注明，单票失败不拖垮整批，全部失败 fail-closed。
