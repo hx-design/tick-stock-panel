@@ -447,129 +447,35 @@ def test_process_collector_registered_with_fixed_time_config(tmp_path):
     assert cfg.pull.granularity == "intraday"
 
 
-def test_to_tdx_code():
-    assert auction_track._to_tdx_code("000001.SZ") == "sz000001"
-    assert auction_track._to_tdx_code("600519.SH") == "sh600519"
-    assert auction_track._to_tdx_code("600519") == "sh600519"
-    assert auction_track._to_tdx_code("000001") == "sz000001"
-    assert auction_track._to_tdx_code("not-a-code") is None
-    assert auction_track._to_tdx_code("") is None
+class _StubProvider:
+    """经标准路由的 stub provider: 按 symbol 返回成品行, fail 集合抛请求失败。"""
+
+    def __init__(self, rows_by_symbol=None, fail=()):
+        self.rows_by_symbol = rows_by_symbol or {}
+        self.fail = set(fail)
+        self.calls: list[tuple[str, str | None]] = []
+
+    def get_auction_process(self, symbol, date=None):
+        self.calls.append((symbol, date))
+        if symbol in self.fail:
+            from app.data_providers.base import ProviderRequestError
+            raise ProviderRequestError(f"{symbol}: gateway 拒绝")
+        return [dict(r) for r in self.rows_by_symbol.get(symbol, ())]
 
 
-def test_build_process_rows_window_and_match_row():
-    series = {"points": [
-        # 09:15:00 在窗口内; price_milli 优先 (无 f32 噪声)
-        {"time_label": "09:15:00", "time_seconds": 33300, "price": 11.260000228881836,
-         "price_milli": 11260, "matched_volume": 10, "unmatched_volume": 35,
-         "unmatched_direction_raw": -1},
-        # 09:24:59 在窗口内, price_milli 缺失回退 price
-        {"time_label": "09:24:59", "time_seconds": 33899, "price": 11.24,
-         "matched_volume": 890, "unmatched_volume": 1657, "unmatched_direction_raw": -1},
-        # 09:25:00 撮合时刻的虚撮合点 → 丢弃 (终态由 match 行表达)
-        {"time_label": "09:25:00", "time_seconds": 33900, "price_milli": 11250,
-         "matched_volume": 900, "unmatched_volume": 100, "unmatched_direction_raw": 1},
-        # 尾盘竞价点 → 丢弃
-        {"time_label": "14:59:51", "time_seconds": 53991, "price_milli": 11110,
-         "matched_volume": 10835, "unmatched_volume": 4760, "unmatched_direction_raw": 1},
-        # 无信息量 (价量皆无) → 跳过
-        {"time_label": "09:16:00", "time_seconds": 33360, "price": None, "matched_volume": None},
-        None,
-    ]}
-    match = {"time_label": "09:25", "price": 11.25, "price_milli": 11250,
-             "volume": 10484, "order_count": 335, "event_kind": "opening_match"}
-    rows, stats = auction_track.build_process_rows(
-        series, match, symbol="000001.SZ", collected_at="c")
-    assert stats == {"process_rows": 2, "dropped_window": 2,
-                     "skipped_invalid": 2, "match_rows": 1}
-    proc = [r for r in rows if r["kind"] == "process"]
-    assert [r["time"] for r in proc] == ["09:15:00", "09:24:59"]
-    assert proc[0]["price"] == pytest.approx(11.26)
-    assert proc[1]["price"] == pytest.approx(11.24)
-    assert proc[0]["unmatched_dir"] == -1
-    assert proc[0]["order_count"] is None
-    m = rows[-1]
-    assert m["kind"] == "match" and m["time"] == "09:25:00"
-    assert m["price"] == pytest.approx(11.25)
-    assert m["matched_volume"] == pytest.approx(10484)
-    assert m["order_count"] == pytest.approx(335)
-    assert m["unmatched_volume"] is None and m["unmatched_dir"] is None
+def _provider_process_rows(symbol, n=3):
+    return [
+        {"symbol": symbol, "time": f"09:15:{i:02d}", "kind": "process",
+         "price": 10.0 + i, "matched_volume": 10 * (i + 1), "unmatched_volume": 5,
+         "unmatched_dir": -1, "order_count": None, "collected_at": "c"}
+        for i in range(n)
+    ]
 
 
-def test_build_process_rows_match_missing_is_independent_state():
-    """撮合未到: 过程行照写, 不伪造 match 行。"""
-    series = {"points": [
-        {"time_label": "09:20:00", "time_seconds": 33600, "price_milli": 10000,
-         "matched_volume": 5, "unmatched_volume": 0, "unmatched_direction_raw": 0},
-    ]}
-    rows, stats = auction_track.build_process_rows(
-        series, None, symbol="000001.SZ", collected_at="c")
-    assert stats["match_rows"] == 0
-    assert [r["kind"] for r in rows] == ["process"]
-    # 全空 series + 无撮合 → 0 行 (调用方按失败处理)
-    rows2, _ = auction_track.build_process_rows(
-        {"points": []}, None, symbol="000001.SZ", collected_at="c")
-    assert rows2 == []
-
-
-def test_eltdx_gateway_rpc_unwraps_and_raises():
-    class _Resp:
-        def __init__(self, body): self._body = body
-        def raise_for_status(self): pass
-        def json(self): return self._body
-
-    class _Client:
-        def post(self, _url, json=None): return _Resp(self.body)
-
-    ok = _Client(); ok.body = {"ok": True, "result": {"points": []}}
-    assert auction_track.eltdx_gateway_rpc(ok, "http://127.0.0.1:8001/rpc", "auctions.series", {"code": "sz000001"}) == {"points": []}
-    bad = _Client(); bad.body = {"ok": False, "error": {"message": "boom"}}
-    with pytest.raises(RuntimeError, match="boom"):
-        auction_track.eltdx_gateway_rpc(bad, "http://127.0.0.1:8001/rpc", "auctions.series", {"code": "sz000001"})
-
-
-class _StubGatewayResponse:
-    def __init__(self, body): self._body = body
-    def raise_for_status(self): pass
-    def json(self): return self._body
-
-
-class _StubGatewayClient:
-    """按 method+code 返回 {ok,result}; fail_series 抛非 ok, fail_match 抛异常。"""
-
-    def __init__(self, series_by_code, match_by_code, fail_series=(), fail_match=()):
-        self._series = series_by_code
-        self._match = match_by_code
-        self._fail_series = set(fail_series)
-        self._fail_match = set(fail_match)
-        self.calls: list[tuple[str, dict]] = []
-
-    def post(self, _url, json=None):
-        payload = json or {}
-        method, params = payload["method"], payload["params"]
-        self.calls.append((method, dict(params)))
-        code = params["code"]
-        if method == "auctions.series":
-            if code in self._fail_series:
-                return _StubGatewayResponse({"ok": False, "error": {"message": f"主站拒绝 {code}"}})
-            return _StubGatewayResponse({"ok": True, "result": self._series.get(code, {"points": []})})
-        if method in ("trades.opening_match_today", "trades.opening_match_history"):
-            if code in self._fail_match:
-                raise TimeoutError("撮合查询超时")
-            return _StubGatewayResponse({"ok": True, "result": self._match.get(code)})
-        raise AssertionError(f"意外 method: {method}")
-
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
-
-
-def _series_payload(n_points=3, start_s=33300, step=9):
-    return {"points": [
-        {"time_label": f"09:{(start_s + i * step) // 60 % 60:02d}:{(start_s + i * step) % 60:02d}",
-         "time_seconds": start_s + i * step, "price_milli": 10000 + i,
-         "matched_volume": 10 * (i + 1), "unmatched_volume": 5,
-         "unmatched_direction_raw": -1}
-        for i in range(n_points)
-    ]}
+def _provider_match_row(symbol, price=10.5, volume=999, order_count=88):
+    return {"symbol": symbol, "time": "09:25:00", "kind": "match", "price": price,
+            "matched_volume": volume, "unmatched_volume": None,
+            "unmatched_dir": None, "order_count": order_count, "collected_at": "c"}
 
 
 def _process_ctx(tmp_path, params=None):
@@ -582,36 +488,62 @@ def _process_ctx(tmp_path, params=None):
     )
 
 
+def _patch_route(monkeypatch, stub):
+    monkeypatch.setattr(
+        auction_track, "_resolve_process_provider", lambda: ("stub", stub))
+
+
+def test_resolve_process_provider_fail_closed(monkeypatch):
+    """路由解析: tickflow / 数据集未声明 → fail-closed; 有源返回 (名字, provider)。"""
+    from app.data_providers import custom as custom_sources
+    from app.services import preferences
+
+    monkeypatch.setattr(preferences, "get_auction_process_provider", lambda: "tickflow")
+    with pytest.raises(RuntimeError, match="无可用数据源"):
+        auction_track._resolve_process_provider()
+
+    monkeypatch.setattr(preferences, "get_auction_process_provider", lambda: "eltdx_rpc")
+    monkeypatch.setattr(custom_sources, "provider_has_dataset", lambda _n, _d: False)
+    with pytest.raises(RuntimeError, match="eltdx_rpc"):
+        auction_track._resolve_process_provider()
+
+    stub = _StubProvider()
+    monkeypatch.setattr(custom_sources, "provider_has_dataset", lambda _n, _d: True)
+    monkeypatch.setattr(custom_sources, "get_provider", lambda _n: stub)
+    assert auction_track._resolve_process_provider() == ("eltdx_rpc", stub)
+
+
 def test_process_collector_full_partial_and_fail_closed(tmp_path, monkeypatch, caplog):
     import logging
     syms = ["600519.SH", "000555.SZ", "000001.SZ"]
     monkeypatch.setattr(
         auction_track, "resolve_pool_symbols",
         lambda _dd, _p, _day: (syms, ("双池快照缺 last_pool_cand",)))
-    gw = _StubGatewayClient(
-        series_by_code={f"sh600519": _series_payload(), f"sz000555": _series_payload(2),
-                        "sz000001": _series_payload(1)},
-        match_by_code={"sh600519": {"price_milli": 10002, "volume": 999, "order_count": 88},
-                       "sz000555": {"price_milli": 10001, "volume": 555, "order_count": 55}},
-        fail_series={"sz000001"},
+    stub = _StubProvider(
+        rows_by_symbol={
+            "600519.SH": _provider_process_rows("600519.SH", 3) + [_provider_match_row("600519.SH")],
+            "000555.SZ": _provider_process_rows("000555.SZ", 2)
+            + [_provider_match_row("000555.SZ", price=10.1, volume=555, order_count=55)],
+        },
+        fail={"000001.SZ"},
     )
-    monkeypatch.setattr("httpx.Client", lambda **_kw: gw)
+    _patch_route(monkeypatch, stub)
 
     with caplog.at_level(logging.INFO):
         res = auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
     assert any("本轮采集名单 3 只" in r.message for r in caplog.records)
-    # 2 只成功: 3+2 过程点 + 2 撮合行; 000001 series 失败 → partial
+    assert any("数据源 stub" in r.message for r in caplog.records), "日志注明生效数据源"
+    # 2 只成功: 3+2 过程点 + 2 撮合行; 000001 拉取失败 → partial
     kinds = [r["kind"] for r in res.rows]
     assert kinds.count("process") == 5 and kinds.count("match") == 2
-    assert any("eltdx 过程拉取失败 1 只" in e for e in res.partial_errors)
-    assert any("sz000001" in e for e in res.partial_errors)
+    assert any("stub 过程拉取失败 1 只" in e for e in res.partial_errors)
+    assert any("000001.SZ" in e for e in res.partial_errors)
     assert any("缺 1 只" in e for e in res.partial_errors)
     assert any("last_pool_cand" in e for e in res.partial_errors), "池名单缺失照报"
     assert res.skipped_reason is None and res.replace_partition is False
 
     # 全部失败 → fail-closed, 不写空分区
-    gw_all_fail = _StubGatewayClient({}, {}, fail_series={"sh600519", "sz000555", "sz000001"})
-    monkeypatch.setattr("httpx.Client", lambda **_kw: gw_all_fail)
+    _patch_route(monkeypatch, _StubProvider({}, fail=set(syms)))
     with pytest.raises(RuntimeError, match="0 行有效数据"):
         auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
 
@@ -621,22 +553,42 @@ def test_process_collector_full_partial_and_fail_closed(tmp_path, monkeypatch, c
         auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
 
 
-def test_process_collector_match_failure_keeps_process_rows(tmp_path, monkeypatch):
-    """撮合查询失败是独立状态: 过程行照写, 撮合行缺失进 partial。"""
+def test_process_collector_no_provider_fail_closed(tmp_path, monkeypatch):
+    """无可用源 (路由停在 tickflow): fail-closed, 对齐 API 503 语义, 不静默空。"""
+    from app.services import preferences
+
     monkeypatch.setattr(
         auction_track, "resolve_pool_symbols",
         lambda _dd, _p, _day: (["600519.SH"], ()))
-    gw = _StubGatewayClient(
-        series_by_code={"sh600519": _series_payload(2)},
-        match_by_code={},
-        fail_match={"sh600519"},
-    )
-    monkeypatch.setattr("httpx.Client", lambda **_kw: gw)
+    monkeypatch.setattr(preferences, "get_auction_process_provider", lambda: "tickflow")
+    with pytest.raises(RuntimeError, match="无可用数据源"):
+        auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
+
+
+def test_process_collector_match_missing_keeps_process_rows(tmp_path, monkeypatch):
+    """撮合未到是独立状态: provider 只返回过程行, 采集照写不升级为整票失败。"""
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (["600519.SH"], ()))
+    stub = _StubProvider(rows_by_symbol={"600519.SH": _provider_process_rows("600519.SH", 2)})
+    _patch_route(monkeypatch, stub)
     res = auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
-    kinds = [r["kind"] for r in res.rows]
-    assert kinds == ["process", "process"]
-    assert res.partial_errors == () or all("撮合" not in e for e in res.partial_errors), \
-        "撮合失败不升级为整票失败"
+    assert [r["kind"] for r in res.rows] == ["process", "process"]
+    assert res.partial_errors == (), "无撮合行不产生错误"
+
+
+def test_process_collector_zero_rows_symbol_fails(tmp_path, monkeypatch):
+    """provider 返回 0 行的票按失败处理 (不伪装成功)。"""
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (["600519.SH", "000555.SZ"], ()))
+    stub = _StubProvider(rows_by_symbol={
+        "600519.SH": _provider_process_rows("600519.SH", 1) + [_provider_match_row("600519.SH")]})
+    _patch_route(monkeypatch, stub)
+    res = auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
+    assert [r["symbol"] for r in res.rows] == ["600519.SH"] * 2
+    assert any("000555.SZ: 0 行" in e for e in res.partial_errors)
+    assert any("缺 1 只" in e for e in res.partial_errors)
 
 
 @pytest.mark.asyncio
@@ -646,11 +598,10 @@ async def test_process_collector_end_to_end_idempotent(tmp_path, monkeypatch):
     monkeypatch.setattr("app.services.ext_pull.cn_today", lambda: d)
     monkeypatch.setattr(
         auction_track, "resolve_pool_symbols", lambda _dd, _p, _day: (["600519.SH"], ()))
-    gw = _StubGatewayClient(
-        series_by_code={"sh600519": _series_payload(3)},
-        match_by_code={"sh600519": {"price_milli": 10003, "volume": 999, "order_count": 42}},
-    )
-    monkeypatch.setattr("httpx.Client", lambda **_kw: gw)
+    stub = _StubProvider(rows_by_symbol={
+        "600519.SH": _provider_process_rows("600519.SH", 3)
+        + [_provider_match_row("600519.SH", order_count=42)]})
+    _patch_route(monkeypatch, stub)
     registry, _ = configure_backend_extensions(FastAPI())
     state = SimpleNamespace(extension_registry=registry)
     store = ExtConfigStore(tmp_path)
@@ -672,28 +623,32 @@ async def test_process_collector_end_to_end_idempotent(tmp_path, monkeypatch):
     assert m["time"] == "09:25:00" and m["order_count"] == 42
 
 
-def test_process_collector_historical_date_uses_history_endpoints(tmp_path, monkeypatch):
-    """回补: target_date 非当日 → series 带 date, 撮合走 opening_match_history。"""
+def test_process_collector_passes_date_param_for_history(tmp_path, monkeypatch):
+    """回补: target_date 非当日 → provider 收到 "YYYY-MM-DD"; 当日 → None。"""
     monkeypatch.setattr(
-        auction_track, "resolve_pool_symbols",
-        lambda _dd, _p, _day: (["600519.SH"], ()))
-    gw = _StubGatewayClient(
-        series_by_code={"sh600519": _series_payload(2)},
-        match_by_code={"sh600519": {"price_milli": 10001, "volume": 555, "order_count": 5}},
-    )
-    monkeypatch.setattr("httpx.Client", lambda **_kw: gw)
+        auction_track, "resolve_pool_symbols", lambda _dd, _p, _day: (["600519.SH"], ()))
+    stub = _StubProvider(rows_by_symbol={
+        "600519.SH": _provider_process_rows("600519.SH", 2) + [_provider_match_row("600519.SH")]})
+    _patch_route(monkeypatch, stub)
+
     res = auction_track.AuctionProcessCollector().collect(ExtCollectorContext(
         api_version=BACKEND_EXTENSION_API_VERSION,
         data_dir=tmp_path,
-        target_date=date(2026, 12, 1),   # 历史日
+        target_date=date(2020, 1, 6),   # 历史日
         config_id=auction_track.PROCESS_EXT_CONFIG_ID,
         params={},
     ))
     assert [r["kind"] for r in res.rows] == ["process", "process", "match"]
-    methods = {m for m, _ in gw.calls}
-    assert "trades.opening_match_history" in methods
-    assert "trades.opening_match_today" not in methods
-    series_params = [p for m, p in gw.calls if m == "auctions.series"][0]
-    assert series_params == {"code": "sh600519", "date": "2026-12-01"}
-    match_params = [p for m, p in gw.calls if m == "trades.opening_match_history"][0]
-    assert match_params == {"code": "sh600519", "trading_date": "2026-12-01"}
+    assert stub.calls == [("600519.SH", "2020-01-06")]
+
+    # 当日 (target_date=今天): date=None, 走当日接口
+    today = auction_track.cn_now().date()
+    stub.calls.clear()
+    auction_track.AuctionProcessCollector().collect(ExtCollectorContext(
+        api_version=BACKEND_EXTENSION_API_VERSION,
+        data_dir=tmp_path,
+        target_date=today,
+        config_id=auction_track.PROCESS_EXT_CONFIG_ID,
+        params={},
+    ))
+    assert stub.calls == [("600519.SH", None)]
