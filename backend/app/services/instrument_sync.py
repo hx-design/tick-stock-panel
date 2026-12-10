@@ -8,9 +8,16 @@ Starter+ 盘后可用 quotes.get(universes) 顺便补充 name。
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import polars as pl
+from tickflow import (
+    ConnectionError as TFConnectionError,
+    InternalServerError,
+    RateLimitError,
+    TimeoutError as TFTimeoutError,
+)
 
 from app.market_time import cn_today
 from app.services.fs_utils import atomic_write_parquet
@@ -20,6 +27,28 @@ from app.tickflow.client import get_client
 logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
+
+# free-api 单交易所间歇 503 (issue #573): SDK 自带 3 次 1/2/4s 快速重试,
+# 打不穿分钟级故障窗口 (2026-12-10 09:10/15:35 两次实锤)。这里补进程内
+# 长退避重试, 仅对可重试错误; 重试耗尽后异常原样上抛, 走 fail-closed。
+_RETRY_DELAYS_S = (15.0, 30.0, 60.0)
+_RETRYABLE_ERRORS = (InternalServerError, RateLimitError, TFConnectionError, TFTimeoutError)
+
+
+def _get_instruments_with_retry(tf, exchange: str) -> list[dict]:
+    """get_instruments 带进程内长退避重试, 仅对 5xx/429/连接/超时错误。"""
+    delays = iter(_RETRY_DELAYS_S)
+    while True:
+        try:
+            return tf.exchanges.get_instruments(exchange, instrument_type="stock")
+        except _RETRYABLE_ERRORS as e:
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            logger.warning(
+                "get_instruments(%s) 失败: %s, %.0fs 后重试", exchange, e, delay,
+            )
+            time.sleep(delay)
 
 
 def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> list[dict]:
@@ -88,7 +117,7 @@ def sync_instruments(data_dir: Path) -> int:
         failed_exchanges: list[str] = []
         for ex in _EXCHANGES:
             try:
-                items = tf.exchanges.get_instruments(ex, instrument_type="stock")
+                items = _get_instruments_with_retry(tf, ex)
                 if items:
                     all_rows.extend(_flatten_instruments(items, current_limits=current_limits))
                     logger.info("instruments %s: %d stocks", ex, len(items))
