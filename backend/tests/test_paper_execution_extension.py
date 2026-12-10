@@ -599,3 +599,167 @@ def test_negative_trailing_thresholds_normalize_like_backtest(env):
     assert preview["snapshot"]["overrides"][
         "trailing_stop"
     ] == StrategyBacktestService._normalize_pct(-0.05, 0.005, 0.5)
+
+
+# ── 方案二超短退出纪律（断板候选池，规则切换日 2026-12-11）──────────────
+
+
+def enable_ultra(env, enabled=True):
+    state = env.service._load("default")
+    state["exit_profile"] = "ultra_short" if enabled else None
+    env.service._save(state)
+
+
+def ultra_env(env, monkeypatch, *, stop_loss=None):
+    """买入日 26 出单、27 开盘成交、28 为持有日(T+1 可卖)。"""
+    bind(env, overrides={"stop_loss": stop_loss} if stop_loss else {"max_hold_days": 5})
+    enable_ultra(env)
+    env.service.tick(NOW)
+    repo = fill_buys(env, monkeypatch, day=28)
+    env.screener.repo = repo
+    return repo
+
+
+def ultra_quotes(env, live_now, *, price, high):
+    frame = env.screener.frame.with_columns(
+        pl.lit(price).alias("raw_close"),
+        pl.lit(high).alias("raw_high"),
+        pl.lit(live_now.timestamp() * 1000).alias("quote_ts"),
+    )
+    env.service.quotes.status = lambda: {"quote_age_ms": 1}
+    env.service.quotes.get_enriched_today = lambda: (frame, live_now.date())
+
+
+def sells(env):
+    return [o for o in paper.load_orders(env.root) if o["side"] == "sell"]
+
+
+def test_ultra_open_down_sells_at_first_fresh_snapshot(env, monkeypatch):
+    # 昨收 10.0；9:35 快照价 9.5 < 昨收 → 低开卖出（快照价口径），未触涨停。
+    ultra_env(env, monkeypatch)
+    live_now = NOW.replace(day=28, hour=9, minute=35)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=9.5, high=9.5)
+    env.service.tick(live_now)
+    found = sells(env)
+    assert len(found) == 6
+    assert all(
+        o["order_type"] == "market" and o["ref_price"] == 9.5
+        and o["source"].endswith(":ultra_open_down")
+        for o in found
+    )
+
+
+def test_ultra_tail_sell_when_not_limit_up(env, monkeypatch):
+    # 14:52 现价 10.5 < 涨停价 11.0（昨收 10.0 的 10%）→ 尾盘卖出。
+    ultra_env(env, monkeypatch)
+    live_now = NOW.replace(day=28, hour=14, minute=52)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=10.5, high=10.5)
+    env.service.tick(live_now)
+    found = sells(env)
+    assert len(found) == 6
+    assert all(o["source"].endswith(":ultra_tail_sell") for o in found)
+
+
+def test_ultra_holds_when_sealed_at_limit_up(env, monkeypatch):
+    # 14:52 现价 = 涨停价 11.0 → 封板持有，次日重复检验，不卖。
+    ultra_env(env, monkeypatch)
+    live_now = NOW.replace(day=28, hour=14, minute=52)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=11.0, high=11.0)
+    env.service.tick(live_now)
+    assert not sells(env)
+
+
+def test_ultra_broken_board_sells_intraday(env, monkeypatch):
+    # 10:30 当日最高 11.0 曾触涨停、现价 10.6 → 炸板即卖（快照检测口径）。
+    ultra_env(env, monkeypatch)
+    live_now = NOW.replace(day=28, hour=10, minute=30)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=10.6, high=11.0)
+    env.service.tick(live_now)
+    found = sells(env)
+    assert len(found) == 6
+    assert all(o["source"].endswith(":ultra_broken_board") for o in found)
+
+
+def test_ultra_stop_loss_still_fires(env, monkeypatch):
+    # -8% 硬止损由既有风控路径承担：入场 10.0，9:35 现价 9.1 同时满足低开与止损
+    # → stop_loss 优先于超短判定。
+    ultra_env(env, monkeypatch, stop_loss=0.08)
+    live_now = NOW.replace(day=28, hour=9, minute=35)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=9.1, high=9.1)
+    env.service.tick(live_now)
+    found = sells(env)
+    assert len(found) == 6
+    assert all(o["source"].endswith(":stop_loss") for o in found)
+
+
+def test_ultra_ignores_band_exit_signal_and_profile_switch_reroutes(env, monkeypatch):
+    # 票型分流：同一根退出信号 K 线，主池(无 exit_profile)照旧双日破5日线退出，
+    # 超短账户忽略该信号；关掉 exit_profile 后信号退出恢复。
+    bind(env)
+    env.service.tick(NOW)
+    repo = fill_buys(env, monkeypatch, day=28)
+    env.screener.repo = repo
+    set_bar(env, 28, exit=True)
+    enable_ultra(env)
+    env.service.tick(NOW.replace(day=28))
+    assert not sells(env)
+    enable_ultra(env, enabled=False)
+    state = env.service._load("default")
+    state["last_bar"] = None
+    env.service._save(state)
+    env.service.tick(NOW.replace(day=28))
+    assert len(sells(env)) == 6
+
+
+def test_ultra_keeps_max_hold_safety_cap(env, monkeypatch):
+    # 「最长5天」对超短票仅作安全上限：max_hold_days=1 到期仍触发次日开盘卖出。
+    bind(env, overrides={"max_hold_days": 1})
+    enable_ultra(env)
+    env.service.tick(NOW)
+    repo = fill_buys(env, monkeypatch, day=28)
+    # get_daily_batch 走 enriched 分区，临时仓库只有原始日K：补一个只回交易日的桩
+    # （生产由 enriched 数据满足；这里只验证 max_hold 分支本身）。
+    def batch(symbols, start, end, columns=None):
+        days = [DAY.replace(day=d) for d in (26, 27, 28) if start <= DAY.replace(day=d) <= end]
+        frame = pl.DataFrame(
+            {"symbol": [s for s in symbols for _ in days], "date": [d for _ in symbols for d in days]}
+        )
+        return frame.select(columns) if columns else frame
+
+    repo.get_daily_batch = batch
+    env.screener.repo = repo
+    set_bar(env, 28, exit=False)
+    env.service.tick(NOW.replace(day=28))
+    found = sells(env)
+    assert len(found) == 6
+    assert all(o["order_type"] == "next_open" and o["source"].endswith(":max_hold") for o in found)
+
+
+def test_band_account_ignores_ultra_conditions(env, monkeypatch):
+    # 主池纪律零改动：无 exit_profile 的账户在低开/炸板形态下不触发任何卖出。
+    bind(env, overrides={"max_hold_days": 5})
+    env.service.tick(NOW)
+    repo = fill_buys(env, monkeypatch, day=28)
+    env.screener.repo = repo
+    live_now = NOW.replace(day=28, hour=9, minute=35)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=9.5, high=11.0)
+    env.service.tick(live_now)
+    assert not sells(env)
+
+
+def test_ultra_skips_when_prev_close_unavailable(env, monkeypatch):
+    # 取不到昨收是独立状态：不判定、不卖出、状态里如实报缺。
+    ultra_env(env, monkeypatch)
+    env.screener.repo = None
+    live_now = NOW.replace(day=28, hour=9, minute=35)
+    monkeypatch.setattr(paper, "cn_now", lambda: live_now)
+    ultra_quotes(env, live_now, price=9.5, high=9.5)
+    env.service.tick(live_now)
+    assert not sells(env)
+    assert "昨收" in env.service.get("default")["risk_message"]

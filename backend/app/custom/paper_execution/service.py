@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import threading
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from app.market_time import CN_TZ, cn_now, in_continuous_session
@@ -18,6 +18,26 @@ from .snapshot import DIFFERENCES, check_revision, digest, make_snapshot
 
 logger = logging.getLogger(__name__)
 PREFIX = "strategy-exec:"
+
+# 方案二超短退出纪律（owner 2026-12-11 拍板，规则切换日 2026-12-11，周日三组对照
+# 报告按此日切分口径）。适用断板候选池账户（如 funnel_v2）；主池（放量涨停，
+# 如 funnel_v1）维持波段纪律一行不改。票型识别 = 账户级绑定：bind() 强制账户
+# 绑定单一策略且从空仓开始，账户即池，无需逐订单标记。存量持仓随账户一起切换。
+# 五条路径（T+1 起，入场日不动）：
+#   1 竞价低开(开盘价<昨收) → 开盘卖出。判定与成交均用当日首个有效新鲜快照价
+#     (正常为开盘后 15 秒内，与市价单撮合价一致；判定窗 9:30-9:45，行情延迟则
+#     顺延为延迟后首个快照价)。已封板时不卖(封板持有优先)。
+#   2 当日 14:55 未涨停 → 尾盘卖出，成交价 = 触发窗(14:50 起)内的快照价。
+#   3 涨停封住(现价≥涨停价) → 持有，次日重复检验。
+#   4 炸板(曾触涨停后跌开) → 卖出。无分钟数据：用实时快照的当日 raw_high 判定
+#     "曾触涨停"，检测到未封板即以当前快照价市价卖出(延迟 ≤ tick 15s + 行情延迟)；
+#     行情缺失时降级为尾盘未涨停卖出兜底。
+#   5 -8% 硬止损由既有 stop_loss 风控路径承担(任何时点触发即市价卖)。
+# 「最长5天退出」继续作为安全上限保留(max_hold_days)，波段退出信号
+# (双日破 MA5)对本纪律账户不再触发卖出。
+ULTRA_SHORT = "ultra_short"
+ULTRA_OPEN_END = time(9, 45)  # 低开判定窗上界(9:30 起)
+ULTRA_TAIL_START = time(14, 50)  # 尾盘卖出触发窗(14:55 口径，提前防漏 tick)
 
 
 class ExecutionService:
@@ -52,10 +72,18 @@ class ExecutionService:
         state.setdefault("enabled", False)
         state.setdefault("status", "paused")
         state.setdefault("message", "请核对参数后恢复跟单")
-        for key, default in (("events", []), ("risk", {}), ("exits", {}), ("last_bar", None)):
+        for key, default in (
+            ("events", []),
+            ("risk", {}),
+            ("exits", {}),
+            ("last_bar", None),
+            ("exit_profile", None),
+        ):
             state.setdefault(key, default)
         if not isinstance(state["enabled"], bool):
             raise ValueError("跟单启用状态不可用，已停止执行")
+        if state["exit_profile"] not in (None, ULTRA_SHORT):
+            raise ValueError("退出纪律配置不可用，已停止执行")
         return state
 
     def _save(self, state: dict) -> None:
@@ -394,10 +422,12 @@ class ExecutionService:
         )
         with paper.PAPER_LOCK:
             acc, positions, orders = self._check_account(state)
+            # 方案二账户：退出只走超短纪律 + max_hold 安全上限，波段退出信号不触发。
+            ultra = state.get("exit_profile") == ULTRA_SHORT
             for symbol, pos in positions.items():
                 if pos["qty"] <= 0:
                     continue
-                if symbol in exits:
+                if symbol in exits and not ultra:
                     state["exits"].setdefault(
                         symbol, {"reason": "signal", "bar": day, "price": prices.get(symbol)}
                     )
@@ -417,7 +447,7 @@ class ExecutionService:
             blocked = (
                 held
                 | pending
-                | exits
+                | (set() if ultra else exits)
                 | {
                     o["symbol"]
                     for o in orders
@@ -571,9 +601,14 @@ class ExecutionService:
         if not in_continuous_session(now) or not self.quotes:
             return
         risk = state["snapshot"]["overrides"]
-        if not state["exits"] and not any(
-            risk.get(k) is not None
-            for k in ("stop_loss", "take_profit", "trailing_stop", "trailing_take_profit_activate")
+        ultra = state.get("exit_profile") == ULTRA_SHORT
+        if (
+            not state["exits"]
+            and not ultra
+            and not any(
+                risk.get(k) is not None
+                for k in ("stop_loss", "take_profit", "trailing_stop", "trailing_take_profit_activate")
+            )
         ):
             return
         status = self.quotes.status()
@@ -588,11 +623,24 @@ class ExecutionService:
             state["risk_message"] = "实时快照缺少时间戳，保护性风控等待可确认行情"
             return
         stamp = now.timestamp() * 1000
-        prices = {
-            r["symbol"]: r["raw_close"]
-            for r in frame.select("symbol", "raw_close", "quote_ts").to_dicts()
-            if isinstance(r["quote_ts"], (int, float)) and 0 <= stamp - r["quote_ts"] <= 90_000
+        select = ["symbol", "raw_close", "quote_ts"] + (["raw_high"] if ultra else [])
+        rows = {
+            r["symbol"]: r
+            for r in frame.select([c for c in select if c in frame.columns]).to_dicts()
+            if isinstance(r.get("quote_ts"), (int, float)) and 0 <= stamp - r["quote_ts"] <= 90_000
         }
+        prices = {s: r["raw_close"] for s, r in rows.items()}
+        # 超短纪律的昨收/涨停价：盘前批量读原始日K（不持账务锁）；读不到整轮跳过，
+        # 不猜不卖（取不到数是独立状态）。每 tick 约 15 个分区文件，量级可忽略。
+        refs = None
+        if ultra:
+            with paper.PAPER_LOCK:
+                held_now = [
+                    s
+                    for s, p in paper.load_positions(self.data_dir, state["account"]).items()
+                    if p["qty"] > 0
+                ]
+            refs = self._ultra_refs(held_now, day)
         with paper.PAPER_LOCK:
             _, positions, orders = self._check_account(state)
             state["risk_message"] = (
@@ -600,6 +648,16 @@ class ExecutionService:
                 if all(s in prices for s, p in positions.items() if p["qty"] > 0)
                 else "部分持仓行情过期，等待新鲜快照"
             )
+            if ultra and refs is None:
+                state["risk_message"] = "超短退出纪律缺少昨收数据，本轮不判定（不视为无异动）"
+            elif ultra:
+                unfetched = [
+                    s for s, p in positions.items() if p["qty"] > 0 and s not in refs
+                ]
+                if unfetched:
+                    state["risk_message"] = (
+                        "超短退出纪律取不到昨收，未判定: " + ", ".join(sorted(unfetched))
+                    )
             fills = paper.load_fills(self.data_dir, state["account"])
             for symbol, pos in positions.items():
                 if pos["qty"] <= 0:
@@ -642,6 +700,8 @@ class ExecutionService:
                 if buy["date"] >= day.isoformat():
                     continue
                 reason = risk_reason(state["snapshot"]["overrides"], entry, peak, price)
+                if ultra and reason is None and refs is not None:
+                    reason = self._ultra_reason(refs.get(symbol), rows.get(symbol), now, price)
                 if reason:
                     state["exits"].setdefault(
                         symbol, {"reason": reason, "bar": day.isoformat(), "price": price}
@@ -650,6 +710,50 @@ class ExecutionService:
             self._sell_intents(
                 state, positions, orders, prices, attempt_day=day.isoformat(), market=True
             )
+
+    def _ultra_refs(self, symbols: list[str], day: date) -> dict[str, dict] | None:
+        """超短纪律参考价：昨收(raw)与涨停价。整批读不到返回 None，本轮不判定。"""
+        if not symbols:
+            return {}
+        repo = getattr(self.screener, "repo", None)
+        if repo is None or not hasattr(repo, "get_backtest_raw_daily"):
+            return None
+        try:
+            frame = repo.get_backtest_raw_daily(
+                symbols, day - timedelta(days=15), day - timedelta(days=1)
+            )
+        except (ValueError, OSError):
+            return None
+        if frame.is_empty():
+            return None
+        prev = {r["symbol"]: r["raw_close"] for r in frame.sort("date").to_dicts()}
+        result = {}
+        for symbol in symbols:
+            close = _price(prev.get(symbol))
+            if close is None:
+                continue
+            result[symbol] = {
+                "prev_close": close,
+                "limit_up": paper.limit_prices(close, symbol, "stock")[0],
+            }
+        return result
+
+    @staticmethod
+    def _ultra_reason(ref: dict | None, row: dict | None, now: datetime, price: float) -> str | None:
+        """方案二超短退出判定（持有日，T+1 已在上游过滤）。返回退出 reason 或 None。"""
+        if not ref or not row:
+            return None
+        limit_up = ref["limit_up"]
+        if price >= limit_up:
+            return None  # 封板（或触板）持有，次日重复检验
+        high = _price(row.get("raw_high"))
+        if high is not None and high >= limit_up:
+            return "ultra_broken_board"  # 曾触涨停后跌开 → 炸板即卖（快照检测口径）
+        if now.time() <= ULTRA_OPEN_END and price < ref["prev_close"]:
+            return "ultra_open_down"  # 竞价低开 → 开盘卖出（快照价口径）
+        if now.time() >= ULTRA_TAIL_START:
+            return "ultra_tail_sell"  # 14:55 前后未涨停 → 尾盘卖出（快照价口径）
+        return None
 
 
 def _price(value) -> float | None:
