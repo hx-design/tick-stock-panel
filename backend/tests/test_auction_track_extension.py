@@ -521,10 +521,10 @@ def test_eltdx_gateway_rpc_unwraps_and_raises():
         def post(self, _url, json=None): return _Resp(self.body)
 
     ok = _Client(); ok.body = {"ok": True, "result": {"points": []}}
-    assert auction_track.eltdx_gateway_rpc(ok, "auctions.series", {"code": "sz000001"}) == {"points": []}
+    assert auction_track.eltdx_gateway_rpc(ok, "http://127.0.0.1:8001/rpc", "auctions.series", {"code": "sz000001"}) == {"points": []}
     bad = _Client(); bad.body = {"ok": False, "error": {"message": "boom"}}
     with pytest.raises(RuntimeError, match="boom"):
-        auction_track.eltdx_gateway_rpc(bad, "auctions.series", {"code": "sz000001"})
+        auction_track.eltdx_gateway_rpc(bad, "http://127.0.0.1:8001/rpc", "auctions.series", {"code": "sz000001"})
 
 
 class _StubGatewayResponse:
@@ -541,16 +541,18 @@ class _StubGatewayClient:
         self._match = match_by_code
         self._fail_series = set(fail_series)
         self._fail_match = set(fail_match)
+        self.calls: list[tuple[str, dict]] = []
 
     def post(self, _url, json=None):
         payload = json or {}
         method, params = payload["method"], payload["params"]
+        self.calls.append((method, dict(params)))
         code = params["code"]
         if method == "auctions.series":
             if code in self._fail_series:
                 return _StubGatewayResponse({"ok": False, "error": {"message": f"主站拒绝 {code}"}})
             return _StubGatewayResponse({"ok": True, "result": self._series.get(code, {"points": []})})
-        if method == "trades.opening_match_today":
+        if method in ("trades.opening_match_today", "trades.opening_match_history"):
             if code in self._fail_match:
                 raise TimeoutError("撮合查询超时")
             return _StubGatewayResponse({"ok": True, "result": self._match.get(code)})
@@ -668,3 +670,30 @@ async def test_process_collector_end_to_end_idempotent(tmp_path, monkeypatch):
     assert kinds.count("process") == 3 and kinds.count("match") == 1
     m = df.filter(pl.col("kind") == "match").to_dicts()[0]
     assert m["time"] == "09:25:00" and m["order_count"] == 42
+
+
+def test_process_collector_historical_date_uses_history_endpoints(tmp_path, monkeypatch):
+    """回补: target_date 非当日 → series 带 date, 撮合走 opening_match_history。"""
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (["600519.SH"], ()))
+    gw = _StubGatewayClient(
+        series_by_code={"sh600519": _series_payload(2)},
+        match_by_code={"sh600519": {"price_milli": 10001, "volume": 555, "order_count": 5}},
+    )
+    monkeypatch.setattr("httpx.Client", lambda **_kw: gw)
+    res = auction_track.AuctionProcessCollector().collect(ExtCollectorContext(
+        api_version=BACKEND_EXTENSION_API_VERSION,
+        data_dir=tmp_path,
+        target_date=date(2026, 12, 1),   # 历史日
+        config_id=auction_track.PROCESS_EXT_CONFIG_ID,
+        params={},
+    ))
+    assert [r["kind"] for r in res.rows] == ["process", "process", "match"]
+    methods = {m for m, _ in gw.calls}
+    assert "trades.opening_match_history" in methods
+    assert "trades.opening_match_today" not in methods
+    series_params = [p for m, p in gw.calls if m == "auctions.series"][0]
+    assert series_params == {"code": "sh600519", "date": "2026-12-01"}
+    match_params = [p for m, p in gw.calls if m == "trades.opening_match_history"][0]
+    assert match_params == {"code": "sh600519", "trading_date": "2026-12-01"}
