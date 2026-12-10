@@ -185,9 +185,18 @@ def test_track_append_semantics_multi_poll_per_symbol(tmp_path):
 
 # ── 4. 池表: 候选名单并集与字段透传 ───────────────────────────────────────
 
+def _write_state(path, last_run="2026-12-11T15:25:07", pool=None, cand=None):
+    path.write_text(json.dumps({
+        "last_run": last_run,
+        "last_pool": pool if pool is not None else ["300215"],
+        "last_pool_cand": cand if cand is not None else ["000063"],
+    }, ensure_ascii=False), encoding="utf-8")
+
+
 def test_pool_symbol_resolution_unions_cache_watchlist_and_params(tmp_path, monkeypatch):
     (tmp_path / "user_data").mkdir()
     cache = tmp_path / "user_data" / "strategy_cache.json"
+    state = tmp_path / "state.json"
     main, candidate = auction_track.POOL_STRATEGIES
     previous_day = "2026-12-11"
     results = {
@@ -196,11 +205,13 @@ def test_pool_symbol_resolution_unions_cache_watchlist_and_params(tmp_path, monk
         "strong_open": {"as_of": previous_day, "rows": [{"symbol": "000001.SZ"}]},
     }
     cache.write_text(json.dumps({"results": results}), encoding="utf-8")
+    _write_state(state, pool=["300215"], cand=["000063"])  # 与缓存/自选重叠, 并集不变
     monkeypatch.setattr(
         "app.services.watchlist.list_symbols",
         lambda: [{"symbol": "000063.SZ"}, {"symbol": "301316.SZ"}],
     )
-    params = {"extra_symbols": ["600519.sh", "000001.SH", "not-a-code"]}
+    params = {"extra_symbols": ["600519.sh", "000001.SH", "not-a-code"],
+              "pool_state_json": str(state)}
     monday = date(2026, 12, 14)
     symbols, errors = auction_track.resolve_pool_symbols(tmp_path, params, monday)
     assert symbols == ["000063.SZ", "000555.SZ", "300215.SZ", "301316.SZ", "600519.SH"]
@@ -214,8 +225,47 @@ def test_pool_symbol_resolution_unions_cache_watchlist_and_params(tmp_path, monk
 
     cache.unlink()
     symbols, errors = auction_track.resolve_pool_symbols(tmp_path, params, monday)
-    assert symbols == ["000063.SZ", "301316.SZ", "600519.SH"]
-    assert len(errors) == 2
+    assert symbols == ["000063.SZ", "300215.SZ", "301316.SZ", "600519.SH"]
+    assert len(errors) == 2  # 两个策略结果缺失; 双池快照仍覆盖
+
+
+def test_pool_symbol_resolution_covers_gate_state_snapshot(tmp_path, monkeypatch):
+    """复刻 2026-12-10 事故: 策略缓存与 15:25 双池快照漂移时, 池表必须并集覆盖。"""
+    (tmp_path / "user_data").mkdir()
+    cache = tmp_path / "user_data" / "strategy_cache.json"
+    main, candidate = auction_track.POOL_STRATEGIES
+    cache.write_text(json.dumps({"results": {
+        # 盘后重算的缓存名单 (策略定义已改, 与 15:25 快照大面积不同)
+        main: {"as_of": "2026-12-11", "rows": [{"symbol": "300215.SZ"}, {"symbol": "000555.SZ"}]},
+        candidate: {"as_of": "2026-12-11", "rows": [{"symbol": "603122.SH"}]},
+    }}), encoding="utf-8")
+    # 9:27 门槛实际读的 state.json 快照: 裸代码 + 已带后缀混排
+    state = tmp_path / "state.json"
+    _write_state(state, pool=["001255", "002339", "600255"], cand=["603025.SH"])
+    monkeypatch.setattr("app.services.watchlist.list_symbols", lambda: [])
+    monday = date(2026, 12, 14)
+    symbols, errors = auction_track.resolve_pool_symbols(
+        tmp_path, {"pool_state_json": str(state)}, monday)
+    assert symbols == [
+        "000555.SZ", "001255.SZ", "002339.SZ", "300215.SZ",
+        "600255.SH", "603025.SH", "603122.SH",
+    ]
+    assert errors == ()
+
+    # last_run 过期 / 缺候选键 → 独立错误态, 名单照给 (覆盖优先), 不伪装完整
+    _write_state(state, last_run="2026-12-09T15:25:07", pool=["001255"], cand=[])
+    symbols, errors = auction_track.resolve_pool_symbols(
+        tmp_path, {"pool_state_json": str(state)}, monday)
+    assert "001255.SZ" in symbols and "300215.SZ" in symbols
+    assert any("非上一交易日" in e for e in errors)
+    assert any("last_pool_cand" in e for e in errors)
+
+    # state.json 整体读不到 → 报错但策略缓存名单仍覆盖 (回退不空转)
+    state.unlink()
+    symbols, errors = auction_track.resolve_pool_symbols(
+        tmp_path, {"pool_state_json": str(state)}, monday)
+    assert symbols == ["000555.SZ", "300215.SZ", "603122.SH"]
+    assert any("读不到双池快照" in e for e in errors)
 
 
 def test_pool_rows_keep_native_fields_without_unit_conversion():
@@ -345,6 +395,11 @@ async def test_pool_collector_append_semantics(tmp_path, monkeypatch):
     store = ExtConfigStore(tmp_path)
     cfg = auction_track.ensure_pool_config(tmp_path)
     cfg.pull.enabled = True
+    # 指向测试内双池快照, 隔离生产 state.json; 两票恰好覆盖 last_pool/last_pool_cand
+    state_json = tmp_path / "state.json"
+    _write_state(state_json, last_run="2026-12-09T15:25:07",
+                 pool=["600519"], cand=["000555"])
+    cfg.pull.collector_params = {"pool_state_json": str(state_json)}
     store.upsert(cfg)
 
     prices = [(9, 15, 10, 1508.0), (9, 15, 40, 1510.0)]

@@ -6,8 +6,9 @@
   一轮, 每轮每票一行**追加**落盘 (``time_field`` 日内多盘语义, 按
   [symbol, time] 去重), 覆盖任何后续进入双池的命中票。
 - ``ext_auction_track_pool``: 候选池竞价原生轨迹 — fuyao 专用竞价接口
-  ``/api/a-share/auction/snapshot`` (stage=live) 轮询「上一交易日双池策略成员 ∪
-  自选 ∪ collector_params 附加名单」, 字段竞价原生 (含未匹配量
+  ``/api/a-share/auction/snapshot`` (stage=live) 轮询「上一交易日双池成员
+  (tsp-autosync state.json 15:25 快照 ∪ 策略缓存重算结果) ∪ 自选 ∪
+  collector_params 附加名单」, 字段竞价原生 (含未匹配量
   ``auction_unmatched``, 诱多/诱空判定的盘口维度), thscodes ≤100/请求分批
   不截断。9:27 分析端先读本表, 缺票回退全市场表。
 
@@ -22,6 +23,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import time
 from collections.abc import Mapping
@@ -280,11 +282,59 @@ _POOL_FLOAT_FIELDS = (
 
 POOL_STRATEGIES = ("broken_board_recovery", "strict_board_recovery")
 
+# 9:27 门槛的名单真源: tsp-autosync state.json (15:25 快照上一交易日双池)。
+# 策略缓存是盘后重算的另一份快照 — 策略定义或数据在 15:25 后变更即与门槛名单
+# 漂移 (2026-12-10 实例: 昨主池 17 只仅 7 只被轮询, 5 只确认票全部漏采轨迹),
+# 故池表必须并集覆盖两份名单, 缺一份只报错不回退成"覆盖完整"。
+POOL_STATE_JSON = Path("/root/workspace/work/record/gupiao/tsp-autosync/state.json")
+
+
+def _bare_code_to_symbol(code: str) -> str | None:
+    """裸代码 → 带后缀符号 (代码段规则与 ``_is_a_share_stock_symbol`` 一致)。"""
+    c = code.strip().upper()
+    if "." in c:
+        return c
+    if len(c) == 6 and c.isdigit():
+        if c.startswith(("60", "68")):
+            return f"{c}.SH"
+        if c.startswith(("00", "30")):
+            return f"{c}.SZ"
+        if c.startswith(("43", "83", "87", "92")):
+            return f"{c}.BJ"
+    return None
+
+
+def _pool_state_symbols(
+    path: Path, expected_day: date,
+) -> tuple[set[str], tuple[str, ...]]:
+    """读 tsp-autosync state.json 双池快照; 读不到/过期是独立错误态, 不伪装成功。"""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return set(), (f"读不到双池快照 {path} ({exc.__class__.__name__})",)
+    if not isinstance(state, dict):
+        return set(), (f"双池快照 {path} 内容异常",)
+    symbols: set[str] = set()
+    errors: list[str] = []
+    last_run = str(state.get("last_run") or "")
+    if last_run[:10] != expected_day.isoformat():
+        errors.append(f"双池快照 last_run={last_run[:10] or '缺失'} 非上一交易日 {expected_day}")
+    for key in ("last_pool", "last_pool_cand"):
+        codes = state.get(key)
+        if not isinstance(codes, list) or not codes:
+            errors.append(f"双池快照缺 {key}")
+            continue
+        for code in codes:
+            sym = _bare_code_to_symbol(str(code))
+            if sym and _is_a_share_stock_symbol(sym):
+                symbols.add(sym)
+    return symbols, tuple(errors)
+
 
 def resolve_pool_symbols(
     data_dir: Path, params: Mapping[str, Any], target_date: date,
 ) -> tuple[list[str], tuple[str, ...]]:
-    """上一交易日双池成员 ∪ 自选 ∪ 附加名单，并报告缺失的策略结果。"""
+    """上一交易日双池成员 (双池快照 ∪ 策略缓存) ∪ 自选 ∪ 附加名单，并报告缺失来源。"""
     previous_day = target_date - timedelta(days=1)
     closures = announced_weekday_closures()
     while previous_day.weekday() >= 5 or previous_day in closures:
@@ -293,6 +343,13 @@ def resolve_pool_symbols(
 
     symbols: set[str] = set()
     errors: list[str] = []
+    state_path = POOL_STATE_JSON
+    if isinstance(params.get("pool_state_json"), str) and params["pool_state_json"].strip():
+        state_path = Path(params["pool_state_json"].strip())
+    state_symbols, state_errors = _pool_state_symbols(state_path, previous_day)
+    symbols |= state_symbols
+    errors.extend(state_errors)
+
     cache = strategy_cache.read_cache(data_dir) or {}
     results = cache.get("results") or {}
     for strategy_id in POOL_STRATEGIES:
@@ -350,9 +407,10 @@ class AuctionTrackPoolCollector(ExtCollector):
 
     label = "9:15-9:25 候选池竞价轨迹"
     description = (
-        "竞价进行段每 30 秒经 fuyao 专用竞价接口 (stage=live) 轮询「上一交易日双池策略"
-        "成员 ∪ 自选 ∪ collector_params.extra_symbols 附加名单」的竞价原生字段"
-        "(含未匹配量), 每轮每票一行追加落盘; thscodes ≤100/请求自动分批"
+        "竞价进行段每 30 秒经 fuyao 专用竞价接口 (stage=live) 轮询「上一交易日双池成员"
+        "(tsp-autosync 双池快照 ∪ 策略缓存) ∪ 自选 ∪ collector_params.extra_symbols "
+        "附加名单」的竞价原生字段轨迹(含未匹配量), 每轮每票一行追加落盘; "
+        "thscodes ≤100/请求自动分批"
     )
     default_mode = "timeseries"
     default_fields = POOL_FIELDS
@@ -441,7 +499,8 @@ def build_default_pool_config() -> ExtConfig:
         mode="timeseries",
         description=(
             "竞价进行段 09:15-09:25 每 30 秒经 fuyao 专用竞价接口 (stage=live) "
-            "轮询候选名单 (上一交易日双池策略成员∪自选∪附加名单) 的竞价原生字段轨迹 "
+            "轮询候选名单 (上一交易日双池成员: tsp-autosync 双池快照∪策略缓存, "
+            "再并入自选与附加名单) 的竞价原生字段轨迹 "
             "(含未匹配量; auction_pct 等为百分数制), 每轮每票一行追加落盘; "
             "不补录历史, 仅从启用后开始积累"
         ),
