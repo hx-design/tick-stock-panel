@@ -2,7 +2,7 @@
 
 两个扩展表在交易日北京时间 09:15 至 09:25 每 30 秒拉取，按日分区，以 `symbol, time` 合并重采数据。全市场表 `ext_auction_track` 使用工作台配置的实时行情源，池表 `ext_auction_track_pool` 使用扶摇竞价接口 `stage=live`，每批最多 100 只，并记录轮询名单。
 
-池表取上一交易日的 `broken_board_recovery`、`strict_board_recovery`，再并入 TSP 自选和 `collector_params.extra_symbols`。策略结果缺失、过期或批次缺数时，有效行仍写入，状态为 `partial`。9:27 分析先查池表，缺票再查全市场表；两表均无轨迹时标记缺数据。
+池表取上一交易日的双池成员，来源两份并集：`tsp-autosync/state.json` 的 `last_pool`/`last_pool_cand`（15:25 快照，9:27 门槛实际读的名单真源）与 `strategy_cache.json` 的 `broken_board_recovery`、`strict_board_recovery`（盘后重算，策略定义或数据在 15:25 后变更即与快照漂移，2026-12-10 曾致昨主池 17 只仅 7 只被轮询）。再并入 TSP 自选和 `collector_params.extra_symbols`；`collector_params.pool_state_json` 可覆盖双池快照路径（默认 `/root/workspace/work/record/gupiao/tsp-autosync/state.json`）。任一来源缺失、过期或批次缺数时，有效行仍写入，状态为 `partial`，缺源逐一报错。9:27 分析先查池表，缺票再查全市场表；两表均无轨迹时标记缺数据。
 
 ## 启用与验收
 
