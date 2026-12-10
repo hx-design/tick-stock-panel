@@ -680,13 +680,15 @@ def _build_match_row(
     }
 
 
-def eltdx_gateway_rpc(client: Any, method: str, params: dict[str, Any]) -> Any:
+def eltdx_gateway_rpc(client: Any, gateway_url: str, method: str, params: dict[str, Any]) -> Any:
     """eltdx-gateway /rpc 调用; 解包 {ok, result}, 失败抛 RuntimeError。
 
     注意: gateway 对 helpers.* 的 kwargs 传参有缺陷 (返回全 None), 本采集器
     只用原子方法 auctions.series / trades.opening_match_today (实测 dict 传参正常)。
+    必须全 URL 直传: httpx base_url+空相对路径会拼出尾斜杠 /rpc/, gateway 回
+    307 重定向, POST 重定向被 httpx 拒绝 (生产冒烟 2026-12-10 实测)。
     """
-    resp = client.post("", json={"method": method, "params": params})
+    resp = client.post(gateway_url, json={"method": method, "params": params})
     resp.raise_for_status()
     body = resp.json()
     if not isinstance(body, dict) or body.get("ok") is not True:
@@ -694,15 +696,28 @@ def eltdx_gateway_rpc(client: Any, method: str, params: dict[str, Any]) -> Any:
     return body.get("result")
 
 
-def _fetch_process_one(client: Any, symbol: str, collected_at: str) -> list[dict[str, Any]]:
-    """单标的: auctions.series (0x056A 完整过程) + trades.opening_match_today。"""
+def _fetch_process_one(
+    client: Any, gateway_url: str, symbol: str, collected_at: str,
+    trade_date: date | None = None,
+) -> list[dict[str, Any]]:
+    """单标的: auctions.series (0x056A 完整过程) + 09:25 撮合。
+
+    trade_date=None 走当日接口 (opening_match_today); 指定历史日走
+    series(date=) + opening_match_history(trading_date=) — 供回补复用同一路径。
+    """
     tdx = _to_tdx_code(symbol)
     if tdx is None:
         raise RuntimeError(f"无法转 eltdx 代码: {symbol}")
-    series = eltdx_gateway_rpc(client, "auctions.series", {"code": tdx}) or {}
+    if trade_date is None:
+        series = eltdx_gateway_rpc(client, gateway_url, "auctions.series", {"code": tdx}) or {}
+        match_method, match_params = "trades.opening_match_today", {"code": tdx}
+    else:
+        day = trade_date.isoformat()
+        series = eltdx_gateway_rpc(client, gateway_url, "auctions.series", {"code": tdx, "date": day}) or {}
+        match_method, match_params = "trades.opening_match_history", {"code": tdx, "trading_date": day}
     match = None
     try:
-        match = eltdx_gateway_rpc(client, "trades.opening_match_today", {"code": tdx})
+        match = eltdx_gateway_rpc(client, gateway_url, match_method, match_params)
     except Exception as e:  # 撮合未到是独立状态: 过程行照写, 撮合行缺失
         logger.warning("ext_auction_process %s 撮合查询失败: %s", symbol, e)
     rows, _stats = build_process_rows(series, match, symbol=symbol, collected_at=collected_at)
@@ -748,6 +763,8 @@ class AuctionProcessCollector(ExtCollector):
 
         now = cn_now()
         collected_at = now.replace(microsecond=0).isoformat()
+        # 历史日 (回补/手动指定 target_date): series 带 date, 撮合走 history 接口
+        historical = context.target_date != now.date()
         started = time.monotonic()
         rows: list[dict[str, Any]] = []
         failures: list[str] = []
@@ -757,14 +774,13 @@ class AuctionProcessCollector(ExtCollector):
             if time.monotonic() - started > PROCESS_DEADLINE_S:
                 return sym, None, None  # 超时降级: 不再发起新请求
             try:
-                return sym, _fetch_process_one(client, sym, collected_at), None
+                return sym, _fetch_process_one(
+                    client, gateway_url, sym, collected_at,
+                    trade_date=context.target_date if historical else None), None
             except Exception as e:
                 return sym, None, f"{e.__class__.__name__}: {e}"
 
-        with httpx.Client(
-            base_url=gateway_url, timeout=PROCESS_REQUEST_TIMEOUT_S,
-            headers={"Content-Type": "application/json"},
-        ) as client:
+        with httpx.Client(timeout=PROCESS_REQUEST_TIMEOUT_S) as client:
             with ThreadPoolExecutor(max_workers=PROCESS_WORKERS) as ex:
                 for sym, got, err in ex.map(worker, symbols):
                     if err is not None:
