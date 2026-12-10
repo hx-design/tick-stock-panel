@@ -780,7 +780,9 @@ class AuctionProcessCollector(ExtCollector):
             except Exception as e:
                 return sym, None, f"{e.__class__.__name__}: {e}"
 
-        with httpx.Client(timeout=PROCESS_REQUEST_TIMEOUT_S) as client:
+        # trust_env=False: gateway 恒为本机 127.0.0.1, 拒绝继承 shell/服务的
+        # 代理环境变量 (坏 proxy 值会让 httpx 构造即抛 InvalidURL, 实测)
+        with httpx.Client(timeout=PROCESS_REQUEST_TIMEOUT_S, trust_env=False) as client:
             with ThreadPoolExecutor(max_workers=PROCESS_WORKERS) as ex:
                 for sym, got, err in ex.map(worker, symbols):
                     if err is not None:
