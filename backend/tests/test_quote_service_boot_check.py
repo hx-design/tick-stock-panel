@@ -65,14 +65,19 @@ def test_logs_and_does_not_start_when_tier_disallows(monkeypatch, caplog):
     assert any("未启动" in m for m in msgs), f"档位不允许时必须留下可解析的日志行, 实际={msgs}"
 
 
-def test_demotes_preference_when_tier_disallows(monkeypatch):
-    """档位 none 且偏好为开 ⇒ 必须把偏好**同步写 False**(否则 UI 会误显示「已开启」)。"""
+def test_does_not_touch_preference_when_tier_disallows(monkeypatch):
+    """档位 none/探测失败且偏好为开 ⇒ **绝不写 preferences** (2026-12-11 事故根因)。
+
+    旧版本在这里把 realtime_quotes_enabled 持久化为 False: 重启期间旧进程
+    SIGTERM 抖动 → 能力探测瞬时失败 → 偏好被写成 False → 新进程静默不启动,
+    监控盲区 30 分钟。持久化语义归用户显式 disable(), boot_check 只做本次决策。
+    """
     saved: list[dict] = []
     monkeypatch.setattr(preferences, "save", lambda updates: saved.append(updates))
     qs, started = _make(monkeypatch, tier_allowed=False, pref_enabled=True)
     qs.boot_check()
     assert started == [], "档位 none 时不应启动"
-    assert saved == [{"realtime_quotes_enabled": False}], f"应把偏好降级写回, 实际={saved}"
+    assert saved == [], f"boot_check 不得持久化偏好, 实际写了: {saved}"
 
 
 @pytest.mark.xfail(

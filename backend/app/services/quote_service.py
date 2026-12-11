@@ -459,17 +459,18 @@ class QuoteService:
     def boot_check(self) -> None:
         """启动时检查 preferences，若 enabled 则自动启动。
 
-        none 档无实时行情权限:即使 preferences 标记为 enabled,
-        也不启动,并同步 preferences 为关闭(避免 UI 误显示已开启)。
+        档位/能力不允许 (none 档、或能力探测瞬时失败): 本进程不启动轮询并留日志,
+        但**绝不写 preferences** — 持久化语义归用户显式 disable() (与 stop() 同一原则)。
+        2026-12-11 事故: 重启期间旧进程 SIGTERM 抖动导致能力探测瞬时失败,
+        旧版本在此把 realtime_quotes_enabled 持久化为 False, 新进程静默不启动,
+        监控盲区 30 分钟; 探测恢复后本应自愈的重启也因此需要手动再开。
         """
         from app.services import preferences
         if not self.is_realtime_allowed():
-            if preferences.get_realtime_quotes_enabled():
-                self._save_enabled(False)
             # 带生效源: 便于判断「该切哪个源」, 而不是只看到 TickFlow 档位
             from app.data_providers.capabilities import capability_gate
             _, label = capability_gate("realtime")
-            logger.info("实时行情未启动: %s 不可用", label)
+            logger.warning("实时行情本轮未启动 (偏好保持不变): %s 不可用", label)
             return
         if preferences.get_realtime_quotes_enabled():
             self.start()
