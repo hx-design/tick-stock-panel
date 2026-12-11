@@ -652,3 +652,164 @@ def test_process_collector_passes_date_param_for_history(tmp_path, monkeypatch):
         params={},
     ))
     assert stub.calls == [("600519.SH", None)]
+
+
+# ---------------------------------------------------------------------------
+# ext_auction_process 全量模式 (all_market=true)
+# ---------------------------------------------------------------------------
+
+def _write_instruments(tmp_path, symbols):
+    d = tmp_path / "instruments"
+    d.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"symbol": symbols}).write_parquet(d / "instruments.parquet")
+
+
+def test_all_market_symbol_list_pool_first_and_filters(tmp_path):
+    """全量名单: 池票在前、其余代码序; ETF/指数代码段剔除; 池票不在表中也保留。"""
+    _write_instruments(tmp_path, [
+        "600519.SH", "000001.SZ", "300750.SZ", "688981.SH",
+        "510300.SH",   # SH ETF 代码段 → 剔除
+        "159915.SZ",   # SZ ETF 代码段 → 剔除
+        "000300.SH",   # 指数风格代码 → 剔除
+        "430047.BJ",   # 北交所正股 → 保留
+    ])
+    pool = ["300750.SZ", "000001.SZ"]
+    syms, err = auction_track._all_market_symbols(tmp_path, pool)
+    assert err is None
+    # 池票 (resolve_pool_symbols 已排序) 在前, 其余按代码序, 池票不重复
+    assert syms == ["300750.SZ", "000001.SZ", "430047.BJ", "600519.SH", "688981.SH"]
+
+    # 池票即使不在 instruments 表也保留 (新上市票不漏采)
+    syms2, _ = auction_track._all_market_symbols(tmp_path, ["600000.SH"])
+    assert syms2[0] == "600000.SH"
+    assert "600000.SH" not in syms2[1:]
+
+
+def test_all_market_symbol_list_missing_table_fail_closed(tmp_path):
+    """instruments 表缺失是独立错误态, 不静默退回池名单。"""
+    syms, err = auction_track._all_market_symbols(tmp_path, ["000001.SZ"])
+    assert syms == [] and err is not None and "instruments" in err
+
+
+class _FlakyStubProvider(_StubProvider):
+    """fail 集合首次调用抛错 (验证退避重试 1 次), 第二次起正常返回。"""
+
+    def __init__(self, rows_by_symbol=None, fail_once=(), fail=()):
+        super().__init__(rows_by_symbol=rows_by_symbol, fail=fail)
+        self.fail_once = set(fail_once)
+        self.failed_once: set[str] = set()
+
+    def get_auction_process(self, symbol, date=None):
+        if symbol in self.fail_once and symbol not in self.failed_once:
+            self.failed_once.add(symbol)
+            from app.data_providers.base import ProviderRequestError
+            raise ProviderRequestError(f"{symbol}: gateway 瞬时拒绝")
+        return super().get_auction_process(symbol, date)
+
+
+def test_process_all_market_mode_pool_first_flush_retry_partial(tmp_path, monkeypatch):
+    """全量模式: 池票优先落盘、单票失败退避重试 1 次、部分失败记 partial 不 fail。"""
+    pool = ["000001.SZ"]
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (list(pool), ()))
+    _write_instruments(tmp_path, [
+        "000001.SZ", "600519.SH", "300750.SZ", "510300.SH",  # 510300 ETF → 剔除
+    ])
+    stub = _FlakyStubProvider(
+        rows_by_symbol={
+            "000001.SZ": _provider_process_rows("000001.SZ", 2) + [_provider_match_row("000001.SZ")],
+            "600519.SH": _provider_process_rows("600519.SH", 2) + [_provider_match_row("600519.SH")],
+        },
+        fail_once={"600519.SH"},   # 首次失败, 重试成功
+        # 300750.SZ: 无 rows_by_symbol 条目 → 0 行 → 重试仍 0 行 → 失败 (停牌口径)
+    )
+    _patch_route(monkeypatch, stub)
+
+    flushes: list[set[str]] = []
+    real_rows_to_parquet = auction_track.rows_to_parquet
+
+    def _spy(rows, cfg, dd, **kw):
+        flushes.append({r["symbol"] for r in rows})
+        return real_rows_to_parquet(rows, cfg, dd, **kw)
+
+    monkeypatch.setattr(auction_track, "rows_to_parquet", _spy)
+    monkeypatch.setattr(auction_track, "PROCESS_RETRY_BACKOFF_S", 0.0)
+
+    res = auction_track.AuctionProcessCollector().collect(
+        _process_ctx(tmp_path, params={"all_market": True}))
+
+    # 名单 = 池 1 + 其余 2 (ETF 剔除); 300750 零数据两次 → partial 不 fail
+    assert {r["symbol"] for r in res.rows} == {"000001.SZ", "600519.SH"}
+    assert any("300750.SZ" in e for e in res.partial_errors)
+    assert any("300750.SZ: 0 行" in e for e in res.partial_errors)
+    assert any("失败 1 只" in e for e in res.partial_errors)
+    assert "全市场 3 只 (池 1 只优先)" in res.message
+    # 首次落盘只有池票 (9:27 名单依赖), 且确实在采集过程中途发生
+    assert flushes and flushes[0] == {"000001.SZ"}
+    # 中间盘只落池票; 600519 的行由 collect 返回值交给框架统一落 (本测试直调无框架)
+    part = (tmp_path / "ext_data" / auction_track.PROCESS_EXT_CONFIG_ID
+            / "timeseries" / "date=2026-12-11" / "part.parquet")
+    df = pl.read_parquet(part, glob=False)
+    assert set(df["symbol"].to_list()) == {"000001.SZ"}
+    assert len(df) == 3  # 2 过程点 + 1 撮合行
+
+
+def test_process_all_market_mode_deadline_budget(tmp_path, monkeypatch):
+    """全量模式用 240s 预算, 不受池模式 25s deadline 约束; 全超时仍 fail-closed。"""
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (["000001.SZ"], ()))
+    _write_instruments(tmp_path, ["000001.SZ"])
+    stub = _StubProvider(rows_by_symbol={
+        "000001.SZ": _provider_process_rows("000001.SZ", 1) + [_provider_match_row("000001.SZ")]})
+    _patch_route(monkeypatch, stub)
+
+    # 池模式 deadline 置负不影响全量模式 (各用各的预算)
+    monkeypatch.setattr(auction_track, "PROCESS_DEADLINE_S", -1.0)
+    res = auction_track.AuctionProcessCollector().collect(
+        _process_ctx(tmp_path, params={"all_market": True}))
+    assert len(res.rows) == 2
+
+    # 全量预算也超时 → 超时降级, 0 行 fail-closed
+    monkeypatch.setattr(auction_track, "PROCESS_ALL_MARKET_DEADLINE_S", -1.0)
+    with pytest.raises(RuntimeError, match="超时降级"):
+        auction_track.AuctionProcessCollector().collect(
+            _process_ctx(tmp_path, params={"all_market": True}))
+
+
+def test_process_all_market_mode_missing_instruments_fail_closed(tmp_path, monkeypatch):
+    """全量模式但 instruments 表缺失 → fail-closed, 不静默退回池名单。"""
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (["000001.SZ"], ()))
+    stub = _StubProvider(rows_by_symbol={
+        "000001.SZ": _provider_process_rows("000001.SZ", 1)})
+    _patch_route(monkeypatch, stub)
+    with pytest.raises(RuntimeError, match="instruments"):
+        auction_track.AuctionProcessCollector().collect(
+            _process_ctx(tmp_path, params={"all_market": True}))
+    assert stub.calls == [], "名单构造失败不应发起任何请求"
+
+
+def test_process_pool_mode_unchanged_without_all_market_param(tmp_path, monkeypatch):
+    """不传 all_market: 行为与历史池模式一致 — 不读 instruments、不分块落盘。"""
+    monkeypatch.setattr(
+        auction_track, "resolve_pool_symbols",
+        lambda _dd, _p, _day: (["000001.SZ"], ()))
+    stub = _StubProvider(rows_by_symbol={
+        "000001.SZ": _provider_process_rows("000001.SZ", 2) + [_provider_match_row("000001.SZ")]})
+    _patch_route(monkeypatch, stub)
+    flushes: list[set[str]] = []
+    real_rows_to_parquet = auction_track.rows_to_parquet
+
+    def _spy(rows, cfg, dd, **kw):
+        flushes.append({r["symbol"] for r in rows})
+        return real_rows_to_parquet(rows, cfg, dd, **kw)
+
+    monkeypatch.setattr(auction_track, "rows_to_parquet", _spy)
+
+    res = auction_track.AuctionProcessCollector().collect(_process_ctx(tmp_path))
+    assert len(res.rows) == 3
+    assert flushes == [], "池模式不做采集器侧落盘"
+    assert not (tmp_path / "instruments").exists()
