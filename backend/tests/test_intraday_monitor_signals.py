@@ -148,15 +148,6 @@ def test_intraday_rule_rejects_non_symbol_scope():
         monitor_rules.validate(_intraday_rule("all"))
 
 
-def test_intraday_rule_accepts_custom_csgi_signal_field():
-    """自定义盘中信号列 (csgi_*) 可以作为 truth 条件 — 评估链路/前端选项均支持,
-    校验白名单必须对齐 (曾因 _SIGNAL_PREFIXES 漏 csgi_ 前缀, 保存即 400)。"""
-    rule = _intraday_rule()
-    rule["conditions"] = [{"field": "csgi_kls_20261211_002642_above_1387", "op": "truth"}]
-    monitor_rules.validate(rule)  # 不抛即通过
-    assert monitor_rules.uses_intraday_signals(rule)
-
-
 def test_intraday_support_uses_capability_limits(monkeypatch):
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
     capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits(batch=25, rpm=30)})

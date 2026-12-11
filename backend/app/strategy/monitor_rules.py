@@ -56,9 +56,8 @@ VD_BASIC_FILTER_DEFAULTS: dict = {
     "exclude_st": True,
 }
 
-# 布尔信号列前缀 (op=truth 时 field 取这些); csgi_ 为自定义盘中信号列,
-# 与 uses_intraday_signals/monitor._signal_label/前端选项的口径对齐
-_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
+# 布尔信号列前缀 (op=truth 时 field 取这些)
+_SIGNAL_PREFIXES = ("signal_", "csg_")
 
 
 # ── 持久化 (镜像 custom_signals.py) ─────────────────────
