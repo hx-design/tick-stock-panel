@@ -2328,8 +2328,13 @@ def compute_enriched_today(
     # 自定义信号（日级实时路径注入; 偏移=1 条件读 _prev_ 昨日值列,
     # 增量热路径复用模块级缓存 _custom_signal_exprs_today, 失效由
     # invalidate_custom_signals 统一管理）。
+    # 条件引用的注册表因子列 (如 ma5_bias) 先复用评分物化管线补算 —
+    # 与历史路径 compute_signals 同一条口径; 不补算时这些信号会因缺列
+    # 被 inject 告警跳过, 引用它们的监控规则盘中空转。
     from app.strategy import custom_signals
-    df = custom_signals.inject(df, _get_custom_signal_exprs_today())
+    _exprs_today = _get_custom_signal_exprs_today()
+    df = custom_signals.materialize_factor_columns(df, _exprs_today)
+    df = custom_signals.inject(df, _exprs_today)
     # 昨日值列使命完成 (连板递推状态 _prev_consec_* 已在上方 drop_cols 清理)
     df = df.drop([
         c for c in df.columns
