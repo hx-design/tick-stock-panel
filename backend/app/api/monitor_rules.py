@@ -230,12 +230,14 @@ def list_rules(request: Request):
         rule for rule in rules
         if rule.get("enabled", True) and uses_intraday_signals(rule)
     ]
-    pooled_symbols = {
-        str(symbol)
-        for rule in intraday_rules
-        for symbol in rule.get("symbols", [])
-        if symbol
-    }
+    # 标的池含 watchlist_group 分组成员 (与引擎 intraday_signal_symbols 同口径)
+    from app.strategy.monitor import intraday_rule_symbols
+
+    pooled_symbols: set[str] = set()
+    for rule in intraday_rules:
+        members = intraday_rule_symbols(rule)
+        if members:
+            pooled_symbols.update(members)
     runtime_warning = ""
     if intraday_rules and not support["available"]:
         runtime_warning = str(support["reason"])
@@ -344,14 +346,22 @@ def save_rule(req: RuleModel, request: Request):
         support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
         if not support["available"]:
             raise HTTPException(status_code=403, detail=str(support["reason"]))
-        symbols = set(str(symbol) for symbol in rule.get("symbols", []) if symbol)
+        # 标的池含 watchlist_group 分组成员 (与引擎 intraday_signal_symbols 同口径)
+        from app.strategy.monitor import intraday_rule_symbols
+
+        symbols: set[str] = set()
+        own = intraday_rule_symbols(rule)
+        if own:
+            symbols.update(own)
         for saved in monitor_rules.load_all(_data_dir(request)):
             if (
                 saved.get("id") != rule.get("id")
                 and saved.get("enabled", True)
                 and uses_intraday_signals(saved)
             ):
-                symbols.update(str(symbol) for symbol in saved.get("symbols", []) if symbol)
+                others = intraday_rule_symbols(saved)
+                if others:
+                    symbols.update(others)
         max_symbols = int(support["max_symbols"])
         if len(symbols) > max_symbols:
             raise HTTPException(

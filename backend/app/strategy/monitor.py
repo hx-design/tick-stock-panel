@@ -225,7 +225,7 @@ class StrategyMonitorService:
 # 通用监控规则引擎 MonitorRuleEngine
 # ================================================================
 
-_SIGNAL_PREFIXES = ("signal_", "csg_")
+_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
 
 
 # ── 自选分组作用域: group_id → 成员集合解析 (进程内缓存) ────
@@ -282,6 +282,14 @@ def _group_members_or_none(rule: dict) -> frozenset[str] | None:
 
 def _is_signal_field(field: str) -> bool:
     return any(field.startswith(p) for p in _SIGNAL_PREFIXES)
+
+
+def intraday_rule_symbols(rule: dict) -> frozenset[str] | None:
+    """分时信号规则的监听标的集: symbols 作用域取 rule.symbols,
+    watchlist_group 作用域取分组成员 (分组删除/读取失败 → None, fail-closed)。"""
+    if rule.get("scope") == "watchlist_group":
+        return _group_members_or_none(rule)
+    return frozenset(str(s) for s in rule.get("symbols", []) if s)
 
 
 def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) -> pl.DataFrame:
@@ -579,16 +587,18 @@ class MonitorRuleEngine:
         )
 
     def intraday_signal_symbols(self, asset_type: str) -> set[str]:
-        """返回启用的分时信号规则所需标的并集。"""
+        """返回启用的分时信号规则所需标的并集 (symbols 逐票 + watchlist_group 分组成员)。"""
         symbols: set[str] = set()
         for rule in list(self._rules.values()):
             if (
                 rule.get("enabled", True)
                 and rule.get("asset_type", "stock") == asset_type
-                and rule.get("scope") == "symbols"
+                and rule.get("scope") in ("symbols", "watchlist_group")
                 and uses_intraday_signals(rule)
             ):
-                symbols.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
+                members = intraday_rule_symbols(rule)
+                if members:
+                    symbols.update(members)
         return symbols
 
     # ── 评估 ───────────────────────────────────────────

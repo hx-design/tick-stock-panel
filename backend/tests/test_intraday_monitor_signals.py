@@ -148,6 +148,75 @@ def test_intraday_rule_rejects_non_symbol_scope():
         monitor_rules.validate(_intraday_rule("all"))
 
 
+def test_intraday_rule_accepts_custom_csgi_signal_field():
+    """自定义盘中信号列 (csgi_*) 可以作为 truth 条件 — 评估链路/前端选项均支持,
+    校验白名单必须对齐 (曾因 _SIGNAL_PREFIXES 漏 csgi_ 前缀, 保存即 400)。"""
+    rule = _intraday_rule()
+    rule["conditions"] = [{"field": "csgi_vwap_cross_down", "op": "truth"}]
+    monitor_rules.validate(rule)  # 不抛即通过
+    assert monitor_rules.uses_intraday_signals(rule)
+
+
+def test_intraday_rule_accepts_watchlist_group_scope(monkeypatch):
+    """分时信号支持 watchlist_group 作用域: 校验放行, 标的池解析分组成员。"""
+    rule = _intraday_rule("watchlist_group")
+    rule["symbols"] = []
+    rule["group_id"] = "g_core"
+    rule["conditions"] = [{"field": "csgi_vwap_cross_down", "op": "truth"}]
+    monitor_rules.validate(rule)  # 不抛即通过
+
+    monkeypatch.setattr(
+        "app.strategy.monitor._group_members_or_none",
+        lambda r: frozenset({"600000.SH", "000001.SZ"}) if r.get("group_id") == "g_core" else None,
+    )
+    engine = MonitorRuleEngine()
+    engine.set_rules([rule])
+    # 盘中帧构造按分组成员取池 (quote_service._inject_intraday_signals 消费)
+    assert engine.intraday_signal_symbols("stock") == {"600000.SH", "000001.SZ"}
+    assert engine.intraday_signal_symbols("etf") == set()
+
+
+def test_intraday_group_scope_pool_fails_closed_when_group_deleted(monkeypatch):
+    """分组已删除 → 标的池为空 (fail-closed), 不退化为全市场。"""
+    monkeypatch.setattr("app.strategy.monitor._group_members_or_none", lambda r: None)
+    rule = _intraday_rule("watchlist_group")
+    rule["symbols"] = []
+    rule["group_id"] = "gone"
+    engine = MonitorRuleEngine()
+    engine.set_rules([rule])
+    assert engine.intraday_signal_symbols("stock") == set()
+
+
+def test_intraday_group_scope_rule_triggers_on_injected_signals(monkeypatch):
+    """组作用域分时规则的端到端链路: 信号列注入 → 按 scope 过滤 → 规则触发。"""
+    monkeypatch.setattr(
+        "app.strategy.monitor._group_members_or_none",
+        lambda r: frozenset({"600000.SH", "000001.SZ"}),
+    )
+    evaluator = IntradaySignalEvaluator()
+    kwargs = {
+        "symbols": {"600000.SH", "000001.SZ"},
+        "prev_close": {"600000.SH": 10.0, "000001.SZ": 10.0},
+        "asset_type": "stock",
+    }
+    evaluator.evaluate(_minute_rows([9.0]), now=datetime(2026, 7, 17, 9, 32), **kwargs)
+    signals = evaluator.evaluate(_minute_rows([9.0, 11.0]), now=datetime(2026, 7, 17, 9, 33), **kwargs)
+    enriched = pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"], "close": [11.0, 10.5], "change_pct": [0.1, 0.05],
+    })
+    rule = _intraday_rule("watchlist_group")
+    rule["symbols"] = []
+    rule["group_id"] = "g_core"
+    rule["cooldown_seconds"] = 0
+    engine = MonitorRuleEngine()
+    engine.set_rules([rule])
+    events = engine.evaluate(evaluator.inject(enriched, signals))
+    # 只有出现上穿边的 600000 触发; 000001 信号列为 False 不触发
+    assert len(events) == 1
+    assert events[0]["symbol"] == "600000.SH"
+    assert events[0]["signals"] == ["signal_intraday_avg_cross_up"]
+
+
 def test_intraday_support_uses_capability_limits(monkeypatch):
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
     capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits(batch=25, rpm=30)})

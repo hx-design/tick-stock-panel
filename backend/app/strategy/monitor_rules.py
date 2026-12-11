@@ -56,8 +56,9 @@ VD_BASIC_FILTER_DEFAULTS: dict = {
     "exclude_st": True,
 }
 
-# 布尔信号列前缀 (op=truth 时 field 取这些)
-_SIGNAL_PREFIXES = ("signal_", "csg_")
+# 布尔信号列前缀 (op=truth 时 field 取这些); csgi_ 为自定义盘中信号列,
+# 与 uses_intraday_signals/monitor._signal_label/前端选项的口径对齐
+_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
 
 
 # ── 持久化 (镜像 custom_signals.py) ─────────────────────
@@ -252,9 +253,9 @@ def validate(rule: dict) -> None:
             field = c.get("field", "")
             op = c.get("op", "")
             if op == "truth":
-                # 布尔信号: field 必须是 signal_/csg_ 前缀
+                # 布尔信号: field 必须是 signal_/csg_/csgi_ 前缀
                 if not _is_signal_field(field):
-                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_ 前缀): {field!r}")
+                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_/csgi_ 前缀): {field!r}")
             elif op in OPS:
                 # 阈值比较: field 必须在白名单, 需要 value
                 if field not in ALLOWED_FIELDS:
@@ -279,8 +280,10 @@ def validate(rule: dict) -> None:
             raise ValueError("scope=watchlist_group 时必须选择自选分组")
         if rule.get("asset_type", "stock") != "stock":
             raise ValueError("自选分组作用域仅支持个股")
-    if uses_intraday_signals(rule) and rule.get("scope") != "symbols":
-        raise ValueError("分时穿越信号仅支持指定标的")
+    if uses_intraday_signals(rule) and rule.get("scope") not in ("symbols", "watchlist_group"):
+        # 分时穿越信号需要为每只标的构建分钟特征帧: symbols 逐票指定, 或由
+        # watchlist_group 分组成员解析 (monitor.intraday_signal_symbols 统一取池)。
+        raise ValueError("分时穿越信号仅支持指定标的或自选分组")
     # sector 作用域的板块 JOIN 尚未实现: _apply_scope 目前会退化为「全市场」,
     # 一条本意针对某板块的规则会对全市场每只命中都触发(告警风暴)。在板块 JOIN
     # 落地前, 拒绝创建 sector 规则(fail-closed), 避免用户建出会刷屏的规则。
