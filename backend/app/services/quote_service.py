@@ -40,7 +40,11 @@ from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
-from app.services.key_level_monitor import KeyLevelMonitor, format_key_level_message
+from app.services.key_level_monitor import (
+    KeyLevelMonitor,
+    format_key_level_message,
+    positions_snapshot_path,
+)
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
 
@@ -481,6 +485,11 @@ class QuoteService:
         """注入 KlineRepository, 用于实时落盘。"""
         self._repo = repo
         self._etf_history_cache = None
+        # 动态位持仓快照路径以运行时 data_dir 为准 (main.py 启动时注入, 先于行情循环)
+        store = getattr(repo, "store", None)
+        mon = getattr(self, "_key_level_monitor", None)
+        if mon is not None and store is not None and getattr(store, "data_dir", None):
+            mon.set_positions_snapshot_path(positions_snapshot_path(store.data_dir))
 
     def set_app_state(self, app_state) -> None:
         """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
