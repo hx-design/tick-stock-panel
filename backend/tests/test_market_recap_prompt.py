@@ -1,5 +1,6 @@
 """复盘系统提示词可配置 — preferences 键、生效链路与 API 端点。"""
 import json
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -74,16 +75,16 @@ async def test_stream_passes_custom_prompt_to_llm(monkeypatch, tmp_path):
         "as_of": "2026-10-21",
         "indices": [],
         "emotion": {"score": 55, "label": "震荡"},
-        "breadth": {"up": 100, "down": 80, "flat": 10},
+        "breadth": {"total": 190, "up": 100, "down": 80, "flat": 10},
         "amount": {"total": 1.5e12},
         "limit": {"limit_up": 50},
     }
     monkeypatch.setattr(market_recap, "build_market_overview", lambda *a, **k: overview)
     monkeypatch.setattr(
-        "app.services.dragon_tiger.build_recap_context", lambda data_dir: "",
+        "app.services.dragon_tiger.build_recap_context", lambda data_dir, day: f"龙虎榜数据日期: {day}",
     )
     monkeypatch.setattr(
-        "app.services.auction_benchmark.build_recap_context", lambda data_dir: "",
+        "app.services.auction_benchmark.build_recap_context", lambda data_dir, day: "",
     )
 
     captured: list[list[dict]] = []
@@ -93,12 +94,17 @@ async def test_stream_passes_custom_prompt_to_llm(monkeypatch, tmp_path):
         yield "正文"
 
     monkeypatch.setattr("app.services.ai_provider.stream_ai_text", _fake_stream)
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        enriched_latest_date=lambda: date(2026, 10, 21),
+        execute_one=lambda sql, args: (None,),
+    )
 
     preferences.set_market_recap_system_prompt("自定义系统提示词A")
     events = [e async for e in market_recap.recap_market_stream(repo)]
     assert "done" in [json.loads(e).get("type") for e in events]
     assert captured[-1][0] == {"role": "system", "content": "自定义系统提示词A"}
+    assert "龙虎榜数据日期: 2026-10-21" in captured[-1][1]["content"]
 
     preferences.set_market_recap_system_prompt("")
     events = [e async for e in market_recap.recap_market_stream(repo)]

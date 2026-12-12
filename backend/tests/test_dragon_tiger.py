@@ -152,9 +152,17 @@ def test_build_recap_context_contains_summary(data_dir, monkeypatch):
     assert "宁波桑田路" in ctx
 
 
-def test_build_recap_context_empty_without_source(data_dir, monkeypatch):
+def test_build_recap_context_names_missing_source(data_dir, monkeypatch):
     monkeypatch.setattr(dt, "_provider", lambda: None)
-    assert dt.build_recap_context(data_dir) == ""
+    assert "扶摇数据源不可用" in dt.build_recap_context(data_dir, date(2026, 8, 28))
+
+
+def test_recap_context_labels_previous_board_date(data_dir, monkeypatch):
+    provider = _use_provider(monkeypatch, _FakeProvider({"2026-08-28"}))
+    ctx = dt.build_recap_context(data_dir, date(2026, 8, 28))
+    assert provider.calls[0] == ("all", "2026-08-28")
+    assert "龙虎榜数据日期: 2026-08-27" in ctx
+    assert "2026-08-28 当日榜单不可用" in ctx
 
 
 # ---- thscode 归一化 (2026-10-29 用户反馈: 退市整理期股/B股 thscode=null 进前端) ----

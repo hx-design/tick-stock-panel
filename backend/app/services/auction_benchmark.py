@@ -258,16 +258,16 @@ def _respond(
     return payload
 
 
-def build_recap_context(data_dir: Path) -> str:
+def build_recap_context(data_dir: Path, target: date_cls | None = None) -> str:
     """AI 复盘的盘前风向标摘要段 (纯文本, 失败返回空串不影响复盘)。"""
     try:
-        payload = get_auction_benchmark(data_dir, None)
+        payload = get_auction_benchmark(data_dir, target)
         if payload.get("state") not in ("ok", "fallback_prev"):
             return ""
         items = payload.get("items") or []
-        if not items:
+        trade_date = payload.get("trade_date")
+        if not items or not trade_date or (target is not None and trade_date > target.isoformat()):
             return ""
-        trade_date = payload.get("trade_date") or ""
         lines = [f"(数据日期: {trade_date})"]
         segs = []
         for i in items:
@@ -275,7 +275,7 @@ def build_recap_context(data_dir: Path) -> str:
                    f"[{'·'.join(i.get('tags') or [])}]")
             if i.get("day0_oc") is not None:
                 seg += f" → 当日开盘买{i['day0_oc']*100:+.2f}%"
-            if i.get("d1_pct") is not None:
+            if i.get("d1_pct") is not None and (target is None or trade_date < target.isoformat()):
                 seg += f", 次日{i['d1_pct']*100:+.2f}%"
             segs.append(seg)
         lines.append("盘前风向标名单: " + "; ".join(segs))

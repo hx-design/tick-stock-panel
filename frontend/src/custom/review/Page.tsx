@@ -427,7 +427,7 @@ export function ReviewPage() {
               </div>
 
               <p className="mb-4 text-[11px] leading-relaxed text-muted">
-                开启后,每个交易日到点自动生成大盘复盘报告并归档,静默执行。
+                开启后，每个交易日到点且当日盘后数据就绪时自动生成并归档。
                 下次打开本页即可在历史列表看到新报告;也可选推送到飞书。
               </p>
 

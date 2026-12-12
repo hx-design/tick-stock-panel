@@ -9,6 +9,7 @@ _prune_stale_price_partitions 按官方日线做 raw_close vs close 值级比对
 """
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -46,6 +47,16 @@ def test_matching_close_partitions_untouched(tmp_path) -> None:
 
     assert _prune_stale_price_partitions(daily, enriched) == []
     assert (enriched / "date=2026-09-04" / "part.parquet").exists()
+
+
+def test_same_close_with_stale_amount_is_pruned_for_recap_day(tmp_path):
+    raw = tmp_path / "kline_daily" / "date=2026-09-04"
+    enriched = tmp_path / "kline_daily_enriched" / "date=2026-09-04"
+    raw.mkdir(parents=True)
+    enriched.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["000001.SZ"], "close": [10.0], "amount": [2e8]}).write_parquet(raw / "part.parquet")
+    pl.DataFrame({"symbol": ["000001.SZ"], "raw_close": [10.0], "amount": [1e8]}).write_parquet(enriched / "part.parquet")
+    assert _prune_stale_price_partitions(raw.parent, enriched.parent, recap_day=date(2026, 9, 4)) == ["2026-09-04"]
 
 
 def test_multiple_stale_dates_all_pruned(tmp_path) -> None:

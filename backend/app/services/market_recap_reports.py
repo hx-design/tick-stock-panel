@@ -13,6 +13,7 @@
   "id": "mkr_xxx",            # 唯一 id(market-recap-report)
   "as_of": "2026-06-27",      # 复盘日期
   "focus": "",                # 用户追加的关心点(可为空)
+  "scheduled": true,          # 可选，仅自动归档，用于同日报告去重
   "content": "# ...markdown", # 报告正文
   "summary": "三大指数齐涨...",  # 一句话摘要
   "emotion_score": 68,        # 情绪分(0-100, 复盘生成时的市场情绪雷达均分)

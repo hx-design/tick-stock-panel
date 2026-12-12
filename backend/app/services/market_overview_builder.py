@@ -16,11 +16,12 @@ import json
 import math
 import os
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 import polars as pl
 
+from app.market_time import CN_TZ
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
@@ -86,20 +87,26 @@ def _quote_status(quote_service) -> dict:
     return qs.status()
 
 
-def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
+def _index_quotes(repo, quote_service, as_of: date | None = None, *, live: bool = False) -> list[dict]:
     rows: list[dict] = []
-    if quote_service and as_of is None:
+    if quote_service and (as_of is None or live):
         df = quote_service.get_index_quotes(list(CORE_INDEX_SYMBOLS))
         if not df.is_empty():
             rows = df.to_dicts()
+            if as_of is not None:
+                rows = [
+                    r for r in rows if (ts := _finite(r.get("timestamp"))) is not None
+                    and datetime.fromtimestamp(ts / 1000, CN_TZ).date() == as_of
+                ]
 
-    if not rows and repo:
+    if (not rows or (live and len(rows) < len(CORE_INDEX_SYMBOLS))) and repo:
+        live_symbols = {r["symbol"] for r in rows}
         placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
         try:
             db_rows = repo.execute_all(
                 f"""
                 WITH ranked AS (
-                    SELECT symbol, date, close,
+                    SELECT symbol, date, close, high, low, amount,
                            row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
                     FROM kline_index_daily
                     WHERE symbol IN ({placeholders})
@@ -108,19 +115,24 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
                     SELECT symbol,
                            max(CASE WHEN rn = 1 THEN date END) AS date,
                            max(CASE WHEN rn = 1 THEN close END) AS last_price,
+                           max(CASE WHEN rn = 1 THEN high END) AS high,
+                           max(CASE WHEN rn = 1 THEN low END) AS low,
+                           max(CASE WHEN rn = 1 THEN amount END) AS amount,
                            max(CASE WHEN rn = 2 THEN close END) AS prev_close
                     FROM ranked
                     WHERE rn <= 2
                     GROUP BY symbol
                 )
-                SELECT symbol, date, last_price, prev_close
+                SELECT symbol, date, last_price, prev_close, high, low, amount
                 FROM latest
                 """,
                 [*CORE_INDEX_SYMBOLS, as_of, as_of],
             )
         except Exception:  # noqa: BLE001
             db_rows = []
-        for symbol, dt, last_price, prev_close in db_rows:
+        for symbol, dt, last_price, prev_close, high, low, amount in db_rows:
+            if symbol in live_symbols or (as_of is not None and dt != as_of):
+                continue
             change_amount = None
             change_pct = None
             lp = _finite(last_price)
@@ -137,6 +149,9 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
                 "prev_close": pc,
                 "change_amount": change_amount,
                 "change_pct": change_pct,
+                "high": high,
+                "low": low,
+                "amount": amount,
             })
 
     by_symbol = {r.get("symbol"): r for r in rows}
@@ -149,6 +164,9 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
             "last_price": _finite(r.get("last_price") if r.get("last_price") is not None else r.get("close")),
             "change_pct": _finite(r.get("change_pct")),
             "change_amount": _finite(r.get("change_amount")),
+            "high": _finite(r.get("high")),
+            "low": _finite(r.get("low")),
+            "amount": _finite(r.get("amount")),
         })
     return out
 
@@ -395,6 +413,8 @@ def build_market_overview(
     quote_service=None,
     depth_service=None,
     as_of: date | None = None,
+    *,
+    live_indices: bool = False,
 ) -> dict:
     """装配市场总览(与原 overview._build_overview 行为一致)。
 
@@ -410,7 +430,7 @@ def build_market_overview(
     explicit_as_of = as_of is not None
     as_of = as_of or svc.latest_date()
     status = _quote_status(quote_service)
-    indices = _index_quotes(repo, quote_service, None if not explicit_as_of else as_of)
+    indices = _index_quotes(repo, quote_service, None if not explicit_as_of else as_of, live=live_indices)
 
     if not as_of:
         return {
@@ -440,7 +460,8 @@ def build_market_overview(
     else:
         cols = [
             "symbol", "name", "close", "change_pct", "amount", "turnover_rate", "volume",
-            "vol_ratio_5d", "consecutive_limit_ups", "signal_limit_up", "signal_broken_limit_up", "signal_limit_down",
+            "vol_ratio_5d", "consecutive_limit_ups", "consecutive_limit_downs",
+            "raw_close", "raw_high", "limit_up_price", "limit_down_price",
             "ma5", "ma20", "ma60", "high_60d", "low_60d", "signal_n_day_high", "signal_n_day_low",
         ]
         df = df.select([c for c in cols if c in df.columns])
@@ -470,26 +491,44 @@ def build_market_overview(
     strong_up = sum(1 for v in pct_values if v >= 0.03)
     strong_down = sum(1 for v in pct_values if v <= -0.03)
 
-    limit_up = sum(1 for r in rows if bool(r.get("signal_limit_up")) or (_finite(r.get("consecutive_limit_ups")) or 0) > 0)
-    broken = sum(1 for r in rows if bool(r.get("signal_broken_limit_up")))
-    limit_down = sum(1 for r in rows if bool(r.get("signal_limit_down")))
-    max_boards = max([int(_finite(r.get("consecutive_limit_ups")) or 0) for r in rows], default=0)
+    # 市场统计复用交易所判定价，不依赖用户是否安装或改写同名策略信号。
+    up_candidates = {}
+    down_candidates = set()
+    broken_symbols = set()
+    for row in rows:
+        symbol = row["symbol"]
+        close = _finite(row.get("raw_close"))
+        high = _finite(row.get("raw_high"))
+        up_price = _finite(row.get("limit_up_price"))
+        down_price = _finite(row.get("limit_down_price"))
+        if (_finite(row.get("consecutive_limit_ups")) or 0) > 0 or (
+            close is not None and up_price is not None and close >= up_price
+        ):
+            up_candidates[symbol] = row
+        elif close is not None and high is not None and up_price is not None and high >= up_price:
+            broken_symbols.add(symbol)
+        if (_finite(row.get("consecutive_limit_downs")) or 0) > 0 or (
+            close is not None and down_price is not None and 0 < close <= down_price
+        ):
+            down_candidates.add(symbol)
 
     # 五档 sealed 修正: 假涨停/假跌停不计入(需 Pro+ depth5.batch 能力)
     sealed_ready = False
-    fake_up = 0
-    fake_down = 0
+    fake_up = set()
+    fake_down = set()
     if depth_service:
         up_map = depth_service.get_sealed_map(as_of, is_down=False)
         down_map = depth_service.get_sealed_map(as_of, is_down=True)
         sealed_ready = bool(up_map or down_map) and depth_service.is_sealed_ready(as_of)
-        if up_map:
-            fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
-        if down_map:
-            fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
-    if sealed_ready:
-        limit_up = max(0, limit_up - fake_up)
-        limit_down = max(0, limit_down - fake_down)
+        if sealed_ready:
+            fake_up = {s for s in up_candidates if up_map.get(s, {}).get("sealed") is False}
+            fake_down = {s for s in down_candidates if down_map.get(s, {}).get("sealed") is False}
+
+    sealed_up = [r for s, r in up_candidates.items() if s not in fake_up]
+    limit_up = len(sealed_up)
+    # 与连板页一致，盘口确认未封的涨停候选归入炸板。
+    broken = len(broken_symbols | fake_up)
+    limit_down = len(down_candidates - fake_down)
 
     seal_rate = limit_up / (limit_up + broken) * 100 if (limit_up + broken) > 0 else 0
 
@@ -525,17 +564,15 @@ def build_market_overview(
 
     tiers_map: dict[int, int] = {}
     tiers_stocks: dict[int, list] = {}
-    for r in rows:
-        n = int(_finite(r.get("consecutive_limit_ups")) or 0)
-        if n > 0:
-            tiers_map[n] = tiers_map.get(n, 0) + 1
-            sym = str(r.get("symbol") or "")
-            if sym:
-                tiers_stocks.setdefault(n, []).append({
-                    "symbol": sym,
-                    "name": r.get("name") or "",
-                    "amount": _finite(r.get("amount")) or 0.0,
-                })
+    for r in sealed_up:
+        n = max(1, int(_finite(r.get("consecutive_limit_ups")) or 0))
+        tiers_map[n] = tiers_map.get(n, 0) + 1
+        tiers_stocks.setdefault(n, []).append({
+            "symbol": r["symbol"],
+            "name": r.get("name") or "",
+            "amount": _finite(r.get("amount")) or 0.0,
+        })
+    max_boards = max(tiers_map, default=0)
     tiers = [
         {
             "boards": k,
@@ -609,7 +646,7 @@ def build_market_overview(
         },
         "amount": {"total": total_amount, "avg": avg_amount},
         "boards": boards,
-        "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
+        "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": len(fake_up), "fake_down": len(fake_down)},
         "distribution": _pct_band_rows(pct_values),
         "trend": {
             "above_ma5": above_ma5,

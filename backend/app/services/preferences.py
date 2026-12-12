@@ -835,9 +835,7 @@ PUSH_CHANNELS = {"feishu", "wecom", "custom", "email"}
 def get_review_schedule() -> dict:
     """定时复盘调度 {"enabled": False, "hour": 15, "minute": 40}。默认关闭。
 
-    默认 15:40: 盘后管道默认 15:35 启动, 留 5 分钟缓冲, 复盘使用管道
-    产出的最终口径数据 (含盘后量校正的日K/enriched)。强制下限 15:00 —
-    偏好收盘后即时复盘 (走实时快照缓存, 不等管道) 的用户可自行调早。
+    默认 15:40，最早可配置为 15:00。到点后等待同日盘后日K与 enriched 就绪。
     """
     d = load().get("review_schedule", {"enabled": False, "hour": 15, "minute": 40})
     return {

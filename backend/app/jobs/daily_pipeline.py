@@ -11,8 +11,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
+from datetime import date, time
 from pathlib import Path
 
 import polars as pl
@@ -23,7 +25,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.config import settings
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.indicators.pipeline import filter_halt_days, run_pipeline
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.parquet import parquet_glob
 from app.repository import KlineRepository
 from app.services import index_sync, instrument_sync, kline_sync
@@ -75,7 +77,7 @@ def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> l
 
 
 def _prune_stale_price_partitions(
-    daily_dir: Path, enriched_dir: Path, max_dates: int = 5
+    daily_dir: Path, enriched_dir: Path, max_dates: int = 5, *, recap_day: date | None = None,
 ) -> list[str]:
     """删除收盘价与官方日线不一致的 enriched 日期分区。
 
@@ -98,19 +100,34 @@ def _prune_stale_price_partitions(
     pruned: list[str] = []
     for ds in common:
         try:
-            daily = pl.read_parquet(
-                parquet_glob(daily_dir / f"date={ds}", "*.parquet"), columns=["symbol", "close"]
+            daily = pl.scan_parquet(parquet_glob(daily_dir / f"date={ds}", "*.parquet"))
+            enr = pl.scan_parquet(parquet_glob(enriched_dir / f"date={ds}", "*.parquet"))
+            fields = [("close", "raw_close", 0.005)]
+            if recap_day is not None and ds == recap_day.isoformat():
+                # 即使收盘价不变，复盘仍依赖定版金额、量比和日内触板价。
+                daily_columns = daily.collect_schema()
+                enriched_columns = enr.collect_schema()
+                fields.extend(
+                    (raw, computed, tolerance)
+                    for raw, computed, tolerance in (
+                        ("high", "raw_high", 0.005), ("low", "raw_low", 0.005),
+                        ("amount", "amount", 0.01), ("volume", "volume", 1e-6),
+                    )
+                    if raw in daily_columns and computed in enriched_columns
+                )
+            joined = daily.select("symbol", *(p[0] for p in fields)).join(
+                enr.select("symbol", *(pl.col(col).alias(f"enriched_{raw}") for raw, col, _ in fields)),
+                on="symbol", how="inner",
             )
-            enr = pl.read_parquet(
-                parquet_glob(enriched_dir / f"date={ds}", "*.parquet"), columns=["symbol", "raw_close"]
-            )
-        except Exception:
+            stale = joined.select(
+                pl.any_horizontal(
+                    (pl.col(raw) - pl.col(f"enriched_{raw}")).abs() > tolerance
+                    for raw, _, tolerance in fields
+                ).any()
+            ).collect().item()
+        except (OSError, pl.exceptions.PolarsError):
             continue  # 列缺失/不可读 → 交给既有完整性检查兜底
-        joined = enr.join(daily, on="symbol", how="inner").drop_nulls()
-        if joined.is_empty():
-            continue
-        bad = joined.filter((pl.col("raw_close") - pl.col("close")).abs() > 0.005)
-        if not bad.is_empty():
+        if stale:
             shutil.rmtree(enriched_dir / f"date={ds}", ignore_errors=True)
             pruned.append(ds)
     return pruned
@@ -185,7 +202,7 @@ def run_now(
     repo: KlineRepository,
     capset: CapabilitySet,
     on_progress: ProgressCb | None = None,
-    override_start_date: _date | None = None,
+    override_start_date: date | None = None,
     override_symbols: list[str] | None = None,
 ) -> dict:
     """立即执行一次盘后管道,支持进度回调。
@@ -269,6 +286,8 @@ def run_now(
     # 日K范围拉取的起点(分支3补缺口/分支4首次/数据修正); 实时增量/跳过时为 None。
     # 供 Step 1.5 除权因子回溯范围对齐: 范围拉取→用日K范围, 非范围→最近N天兜底。
     daily_range_start: _date | None = None
+    written_daily = 0
+    failed_daily_symbols: list[str] = []
 
     # A 股日K拉取开关(默认开);关闭时跳过日K同步,保留已有数据。
     # 数据修正(override_start_date)时即使关闭开关也强制拉取 — 修正就是来补数据的。
@@ -350,6 +369,7 @@ def run_now(
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
+            failed_out=failed_daily_symbols,
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
@@ -370,6 +390,7 @@ def run_now(
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
+            failed_out=failed_daily_symbols,
         )
         new_daily_days = 365
         emit("sync_daily", 45, "日K 完成")
@@ -470,11 +491,11 @@ def run_now(
     # 重新当新日期处理 (值级比对以官方日线为准, 实时源不纠错也能自愈)
     if enriched_exists:
         partial_pruned = _prune_partial_enriched_partitions(daily_dir, enriched_dir)
-        stale_pruned = _prune_stale_price_partitions(daily_dir, enriched_dir)
+        stale_pruned = _prune_stale_price_partitions(daily_dir, enriched_dir, recap_day=today)
         pruned_dates = sorted(set(partial_pruned) | set(stale_pruned))
         if pruned_dates:
             logger.warning(
-                "compute_enriched: 发现 %d 个异常 enriched 分区 (覆盖不全 %d / 收盘价过期 %d), "
+                "compute_enriched: 发现 %d 个异常 enriched 分区 (覆盖不全 %d / 量价过期 %d), "
                 "已删除待重算: %s",
                 len(pruned_dates), len(partial_pruned), len(stale_pruned),
                 ", ".join(pruned_dates[:10]),
@@ -558,6 +579,10 @@ def run_now(
     daily_allowed = capset.has(Cap.KLINE_DAILY_BATCH) or (
         daily_provider != "tickflow" and custom_sources.provider_has_dataset(daily_provider, "daily")
     )
+    # 复盘只依赖股票日K/enriched 和指数日K。无指数同步能力时按本地数据降级。
+    daily_synced = not override_symbols and (not pull_a_share or written_daily > 0) and not failed_daily_symbols
+    if daily_synced and not (daily_allowed and pull_index):
+        _publish_review_inputs(repo, today, require_index=False)
     if daily_allowed and (pull_index or pull_etf):
         _types = []
         if pull_index:
@@ -601,6 +626,8 @@ def run_now(
                 _invalidate("index_instruments")
                 _invalidate("index_daily")
                 _invalidate("index_enriched")
+                if daily_synced:
+                    _publish_review_inputs(repo, today, require_index=True)
 
             if pull_etf:
                 emit("sync_index", 88, "同步 ETF 维表…")
@@ -1100,9 +1127,75 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
 # ================================================================
 
 REVIEW_JOB_ID = "scheduled_review"
+_REVIEW_WAIT_SECONDS = 7200
 
 
-async def _run_scheduled_review(repo) -> None:
+class _ReviewInputs:
+    def __init__(self, repo) -> None:
+        self.repo = repo
+        self.loop = asyncio.get_running_loop()
+        self.ready = asyncio.Event()
+        self.day: date | None = None
+
+    def publish(self, day: date) -> None:
+        self.day = day
+        self.ready.set()
+
+    async def wait(self, day: date) -> bool:
+        if self.day == day:
+            return True
+        self.ready.clear()
+        try:
+            await asyncio.wait_for(self.ready.wait(), timeout=_REVIEW_WAIT_SECONDS)
+        except TimeoutError:
+            return False
+        return self.day == day
+
+
+_review_inputs: _ReviewInputs | None = None
+
+
+def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
+    from app.services.data_integrity import CLOSE_CUTOFF, inspect_daily_partition
+
+    inputs = _review_inputs
+    if inputs is None or inputs.repo is not repo or day != cn_today() or cn_now().time() < CLOSE_CUTOFF:
+        return
+    try:
+        root = repo.store.data_dir
+        if (repo.latest_enriched_date() != day
+                or inspect_daily_partition(root, "kline_daily", day, deep=False)):
+            logger.warning("scheduled review inputs unavailable: stock as_of=%s", day)
+            return
+        if require_index:
+            issue = inspect_daily_partition(root, "kline_index_daily", day, deep=False)
+            # 某些日K源只提供股票。指数缺分区时复盘明示缺项，已有盘中快照则不能当定稿。
+            if issue is not None and issue.kind != "missing":
+                logger.warning("scheduled review inputs unavailable: index as_of=%s", day)
+                return
+        # 旧缓存可能与新 parquet 同日。让复盘按新分区重建，避免在管道线程内等待。
+        repo.invalidate_enriched_asset("stock")
+        inputs.loop.call_soon_threadsafe(inputs.publish, day)
+        logger.info("scheduled review inputs ready: as_of=%s", day)
+    except Exception:
+        logger.exception("scheduled review input publication failed: as_of=%s", day)
+
+
+async def _scheduled_review_at(repo) -> None:
+    day = cn_today()
+    inputs = _review_inputs
+    if inputs is None or inputs.repo is not repo:
+        return
+    if not await inputs.wait(day) or cn_today() != day:
+        logger.warning("scheduled review skipped: inputs not ready for as_of=%s", day)
+        return
+    schedule = _prefs.get_review_schedule()
+    if not schedule["enabled"] or cn_now().time() < time(schedule["hour"], schedule["minute"]):
+        return
+    await _run_scheduled_review(repo, day)
+
+
+async def _run_scheduled_review(repo, as_of: date) -> None:
     """定时复盘 job: 流式生成复盘 → 实时推 SSE(开着页面可见) → 落盘归档 → 推飞书。
 
     与手动「生成复盘」体验一致: 流式事件经 quote_service.push_review_event →
@@ -1122,11 +1215,16 @@ async def _run_scheduled_review(repo) -> None:
             logger.info("scheduled review skipped: AI key not configured")
             return
 
+        if any(r.get("scheduled") and r.get("as_of") == as_of.isoformat()
+               for r in market_recap_reports.list_reports()):
+            logger.info("scheduled review already archived: as_of=%s", as_of)
+            return
+
         app_state = _get_app_state()
         quote_service = getattr(app_state, "quote_service", None) if app_state else None
         depth_service = getattr(app_state, "depth_service", None) if app_state else None
 
-        content, meta = await _stream_review_with_retry(repo, quote_service, depth_service)
+        content, meta = await _stream_review_with_retry(repo, quote_service, depth_service, as_of)
         if not content:
             logger.warning("scheduled review produced no content (meta=%s)", meta)
             # 通知前端进入 error 态(若有页面在听)
@@ -1136,9 +1234,10 @@ async def _run_scheduled_review(repo) -> None:
                     ensure_ascii=False))
             return
 
-        # 落盘: 与手动生成完全相同的归档格式
+        # 自动任务标记用于防止调度改点后重复归档和推送。
         market_recap_reports.save_report({
-            "as_of": meta.get("as_of"),
+            "as_of": as_of.isoformat(),
+            "scheduled": True,
             "focus": "",
             "content": content,
             "summary": meta.get("summary", ""),
@@ -1172,31 +1271,28 @@ async def _run_scheduled_review(repo) -> None:
             pass
 
 
-async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple[str, dict]:
-    """流式生成复盘, 每个事件推 SSE + 累积内容。LLM 断流时最多重试 2 次。
+async def _stream_review_with_retry(repo, quote_service, depth_service, as_of: date) -> tuple[str, dict]:
+    """流式生成复盘并推送进度。LLM 断流时最多重试 2 次。
 
     返回 (content, meta)。重试时推一个 retry 事件让前端清空已累积内容重新开始。
-    成功(收到 done/无 error)或耗尽重试后返回。
+    成功（当日 meta 和完整正文）或耗尽重试后返回。归档成功后由调用方推送 done。
     """
-    import asyncio
     import json
 
     from app.services.market_recap import recap_market_stream
 
     max_attempts = 3  # 初次 + 2 次重试
     last_meta: dict = {}
-    content_parts: list[str] = []
 
     for attempt in range(1, max_attempts + 1):
-        content_parts = []  # 每次重试重新累积
-        failed = False
+        content_parts: list[str] = []
+        last_meta = {}
         try:
-            async for evt_json in recap_market_stream(repo, quote_service, depth_service):
+            async for evt_json in recap_market_stream(repo, quote_service, depth_service, as_of):
                 evt = json.loads(evt_json)
                 t = evt.get("type")
 
-                # 推给前端(让开着页面的用户实时看到, 与手动一致)
-                if quote_service:
+                if quote_service and t in {"meta", "delta"}:
                     quote_service.push_review_event(evt_json)
 
                 if t == "meta":
@@ -1204,19 +1300,16 @@ async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple
                 elif t == "delta" and evt.get("content"):
                     content_parts.append(evt["content"])
                 elif t == "error":
-                    failed = True
                     logger.warning("scheduled review stream error (attempt %d/%d): %s",
                                    attempt, max_attempts, evt.get("message"))
                     break  # 触发重试
                 elif t == "done":
                     # 正常完成
-                    return "".join(content_parts), last_meta
-            # 流自然结束(无 done 事件)且有内容, 视为成功
-            if content_parts and not failed:
-                return "".join(content_parts), last_meta
-        except Exception as e:  # noqa: BLE001
+                    if content_parts and last_meta.get("as_of") == as_of.isoformat():
+                        return "".join(content_parts), last_meta
+                    break
+        except Exception as e:
             # LLM 断流等异常(httpx.RemoteProtocolError)落到这里
-            failed = True
             logger.warning("scheduled review stream exception (attempt %d/%d): %s",
                            attempt, max_attempts, e)
 
@@ -1229,8 +1322,7 @@ async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple
                     {"type": "retry", "attempt": attempt + 1}, ensure_ascii=False))
             await asyncio.sleep(3)
 
-    # 耗尽重试, 返回已累积内容(可能为空)和最后 meta
-    return "".join(content_parts), last_meta
+    return "", last_meta
 
 
 def _maybe_push_review(content: str, meta: dict) -> None:
@@ -1312,18 +1404,18 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
     供 start_scheduler(启动时) 和 settings API(改时间时) 共用。
     用 replace_existing=True, 重复注册只更新 trigger。
 
-    注意: _run_scheduled_review 是协程函数, 必须把函数对象本身(配合 args)传给
+    注意: _scheduled_review_at 是协程函数, 必须把函数对象本身(配合 args)传给
     add_job, 而非用 lambda 包裹 —— 否则 APScheduler 会把 lambda 当同步函数在线程池
     执行, 仅得到一个未 await 的协程对象, 复盘实际不会运行。
     """
     scheduler.add_job(
-        _run_scheduled_review,
+        _scheduled_review_at,
         args=[repo],
         trigger=CronTrigger(day_of_week="mon-fri",
                             hour=hour, minute=minute,
                             timezone="Asia/Shanghai"),
         id=REVIEW_JOB_ID,
-        misfire_grace_time=7200,  # 复盘非关键, 允许 2 小时内补跑
+        misfire_grace_time=_REVIEW_WAIT_SECONDS,
         replace_existing=True,
     )
 
@@ -1338,7 +1430,9 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     sched = preferences.get_pipeline_schedule()
     inst_sched = preferences.get_instruments_schedule()
 
+    global _review_inputs
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
+    _review_inputs = _ReviewInputs(repo)
 
     # 盘前: 同步 instruments（时间由偏好决定）
     def _instruments_task(on_progress=None):
@@ -1442,7 +1536,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
 
     # 定时复盘 (AI 大盘复盘报告): 工作日到点自动生成并归档。
     # 默认关闭 —— 仅当用户在复盘页开启时才注册 job。
-    # 复用 recap_market_once(非流式) + market_recap_reports.save_report(落盘)。
+    # 到点后等待同日盘后输入就绪，再流式生成并归档。
     # quote_service / depth_service 通过 _get_app_state() 延迟取用。
     review_sched = preferences.get_review_schedule()
     if review_sched["enabled"]:

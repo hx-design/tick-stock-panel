@@ -31,6 +31,10 @@ def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str) -> tuple[di
     monkeypatch.setattr(daily_pipeline, "_refresh_views", lambda *_: None)
     monkeypatch.setattr(daily_pipeline, "_refresh_single_view", lambda *_: None)
     monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda *_, **__: [])
+    ready = []
+    monkeypatch.setattr(
+        daily_pipeline, "_publish_review_inputs", lambda repo, day, *, require_index: ready.append(day),
+    )
     if minute_provider == "tickflow":
         monkeypatch.setattr(
             daily_pipeline.kline_sync, "_resolve_minute_provider",
@@ -54,6 +58,7 @@ def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str) -> tuple[di
     calls: list[dict] = []
 
     def fake_sync_minute(symbols, *args, **kwargs):
+        assert ready == [daily_pipeline.cn_today()]
         calls.append({"symbols": symbols, **kwargs})
         return 1
 

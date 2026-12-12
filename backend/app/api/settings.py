@@ -2335,7 +2335,7 @@ class ReviewScheduleIn(BaseModel):
 def update_review_schedule(req: ReviewScheduleIn, request: Request) -> dict:
     """保存定时复盘调度并立即更新 APScheduler job。
 
-    - enabled=True: 注册/更新 job(工作日定时生成复盘报告)
+    - enabled=True: 注册/更新 job(工作日到点、当日盘后数据就绪后生成)
     - enabled=False: 移除 job(停止定时复盘)
     - 校验: 开启时若 AI Key 未配置则拒绝(复盘依赖 AI), 提示用户先配置。
     - 时间下限 15:00(A股收盘), 由 preferences 层强制。

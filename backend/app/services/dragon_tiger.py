@@ -272,17 +272,26 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
         return {"state": "no_data", "message": str(e)}
 
 
-def build_recap_context(data_dir: Path) -> str:
-    """AI 复盘的龙虎榜摘要段 (纯文本, 失败返回空串不影响复盘)。"""
+def build_recap_context(data_dir: Path, target: date_cls | None = None) -> str:
+    """AI 复盘龙虎榜摘要。报告中保留实际榜单日期与缺失原因。"""
     try:
-        payload = get_dragon_tiger(data_dir, None)
-        if payload.get("state") not in ("ok", "fallback_prev"):
-            return ""
-        items = payload.get("all", {}).get("stock_items") or []
-        org_items = payload.get("org", {}).get("stock_items") or []
-        hm_items = payload.get("hot_money", {}).get("hot_money_items") or []
-        trade_date = payload.get("trade_date") or ""
-        lines = [f"(数据日期: {trade_date})"]
+        payload = get_dragon_tiger(data_dir, target)
+        if payload.get("state") == "source_unavailable":
+            return "龙虎榜缺数据：扶摇数据源不可用。"
+        trade_date = payload.get("trade_date")
+        if not trade_date or (target is not None and trade_date > target.isoformat()):
+            return "龙虎榜缺数据：未取得截至复盘日的有效榜单。"
+
+        def board_items(board: str, key: str) -> list[dict]:
+            section = payload.get(board) or {}
+            return (section.get(key) or []) if section.get("trade_date") == trade_date else []
+
+        items = board_items("all", "stock_items")
+        org_items = board_items("org", "stock_items")
+        hm_items = board_items("hot_money", "hot_money_items")
+        lines = [f"龙虎榜数据日期: {trade_date}"]
+        if target is not None and trade_date != target.isoformat():
+            lines.append(f"{target.isoformat()} 当日榜单不可用，以下为前一榜单日。")
 
         top_buy = sorted(
             [i for i in items if (i.get("net_value") or 0) > 0],
@@ -310,7 +319,9 @@ def build_recap_context(data_dir: Path) -> str:
             lines.append("活跃游资: " + "; ".join(
                 f"{h.get('name')} 净买{float(h.get('buying') or 0)/1e8:.2f}亿"
                 for h in sorted(hm_items, key=lambda x: x.get('buying') or 0, reverse=True)[:5]))
+        if not (top_buy or top_sell or org_items or hm_items):
+            lines.append("榜单未返回可摘要的资金明细。")
         return "\n".join(lines)
     except Exception as e:  # noqa: BLE001 — 摘要失败不影响复盘主流程
         logger.debug("龙虎榜复盘摘要构建失败: %s", e)
-        return ""
+        return "龙虎榜缺数据：构建榜单摘要失败。"

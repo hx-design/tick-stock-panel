@@ -14,12 +14,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import date
-from typing import AsyncIterator
+
+import duckdb
 
 from app.services.market_overview_builder import build_market_overview
+from app.services.screener import ScreenerService
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +57,8 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的市场�
 用一句话概括今日市场的**核心矛盾与状态**(如"放量普涨、情绪修复,主线围绕科技扩散"/"指数走强、个股普跌,赚钱效应偏弱")。结尾用【市场状态:偏强 / 中性 / 偏弱】客观描述当日市场强弱,**不下基调结论、不指挥操作**。
 
 ### 2. 📊 盘面总览
-- 三大指数(上证/深证/创业板)表现:谁强谁弱、量能配合
-- 涨跌家数、涨停/跌停/炸板结构、两市成交额(放量/缩量判断)
+- 主要指数(上证/深证/创业板/科创综指)表现:谁强谁弱、量能配合
+- 涨跌家数、涨停/跌停/炸板结构、A股样本成交额(与前一交易日比较)
 - 情绪温度(强势/偏暖/震荡/偏冷/冰点)及一句话依据
 
 ### 3. 📈 指数结构
@@ -124,10 +128,20 @@ def _build_indices_block(overview: dict) -> str:
     for idx in indices:
         name = idx.get("name") or idx.get("symbol")
         price = idx.get("last_price")
+        if price is None:
+            lines.append(f"- {name}: 缺少同日指数行情")
+            continue
         chg = idx.get("change_pct")
-        price_s = f"{price:.2f}" if price is not None else "—"
-        lines.append(f"- {name}: {price_s}  {_fmt_pct(chg)}")
+        lines.append(
+            f"- {name}: {price:.2f}  {_fmt_pct(chg)}"
+            f"，日内高/低 {_fmt_pct(idx.get('high'), '')}/{_fmt_pct(idx.get('low'), '')}"
+            f"，成交额 {_fmt_amount(idx.get('amount'))}"
+        )
     return "\n".join(lines)
+
+
+def _fmt_amount(value) -> str:
+    return f"{value / 1e8:,.2f} 亿元" if value is not None else "缺数据"
 
 
 def _build_breadth_block(overview: dict) -> str:
@@ -137,10 +151,6 @@ def _build_breadth_block(overview: dict) -> str:
     tr = overview.get("trend") or {}
     act = overview.get("activity") or {}
 
-    total_amount = amt.get("total") or 0
-    # 成交额单位换算为亿元(原始为元)
-    amount_yi = total_amount / 1e8 if total_amount else 0
-
     lines = [
         f"- 上涨/下跌/平盘: {b.get('up',0)} / {b.get('down',0)} / {b.get('flat',0)}"
         f"  (上涨占比 {b.get('up_pct',0):.1f}%)",
@@ -148,9 +158,11 @@ def _build_breadth_block(overview: dict) -> str:
         f"  (封板率 {lim.get('seal_rate',0):.0f}%, 最高连板 {lim.get('max_boards',0)})",
     ]
     if lim.get("tiers"):
-        tiers_str = "、".join(f"{t['boards']}板×{t['count']}" for t in lim["tiers"][:5])
+        tiers_str = "、".join(f"{t['boards']}板×{t['count']}" for t in lim["tiers"])
         lines.append(f"- 连板梯队: {tiers_str}")
-    lines.append(f"- 两市成交额: {amount_yi:.0f} 亿元")
+    if lim.get("fake_up"):
+        lines.append(f"- 炸板含盘口确认未封的日K涨停候选 {lim['fake_up']} 只")
+    lines.append(f"- A股样本成交额（含北交所）: {_fmt_amount(amt.get('total'))}")
     lines.append(
         f"- 均线站位: MA5 {tr.get('above_ma5_pct',0):.0f}% / "
         f"MA20 {tr.get('above_ma20_pct',0):.0f}% / MA60 {tr.get('above_ma60_pct',0):.0f}%"
@@ -170,7 +182,9 @@ def _build_sector_block(rank: dict, label: str) -> str:
         if not items:
             return "—"
         return "、".join(
-            f"{it.get('name')}({(it.get('avg_pct') or 0)*100:+.2f}%,领涨:{it.get('leader',{}).get('name','—')})"
+            f"{it.get('name')}({(it.get('avg_pct') or 0)*100:+.2f}%,领涨:{it.get('leader',{}).get('name','—')}"
+            + (f"，成分股成交额 {_fmt_amount(it.get('amount'))}" if label == "行业" else "")
+            + ")"
             for it in items[:5]
         )
     return (
@@ -192,12 +206,15 @@ def _build_emotion_block(overview: dict) -> str:
 
 
 def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context: str = "",
-                       bench_context: str = "") -> str:
+                       bench_context: str = "", previous: dict | None = None) -> str:
     """构建用户消息:复盘日期 + 市场数据精简切片 + 龙虎榜(可选) + 盘前风向标(可选) + 新闻 + 关注点。"""
     as_of = overview.get("as_of") or "今日"
 
     parts: list[str] = [
-        f"复盘日期: {as_of}",
+        f"复盘日期（北京时间）: {as_of}。市场统计和指数均按此日归属。",
+        "请在正文明确复盘日期、前一交易日量能与情绪比较、指数日内高低点及各自成交额、"
+        "行业成分股成交额、龙虎榜数据日期或缺失原因。仅引用提供的数据。"
+        "行业按可用分类快照聚合；指数与行业的成交额可能重叠，不相加。",
         "",
         "## 主要指数",
         _build_indices_block(overview),
@@ -207,6 +224,7 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
         "",
         "## 市场情绪",
         _build_emotion_block(overview),
+        _build_previous_block(overview, previous),
         "",
         "## 概念板块排名",
         _build_sector_block(overview.get("concept_rank"), "概念"),
@@ -215,13 +233,7 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
         _build_sector_block(overview.get("industry_rank"), "行业"),
     ]
 
-    # 龙虎榜资金动向 (fuyao 数据源, 摘要自带数据日期; 无数据源/失败时为空不占段)
-    if lhb_context:
-        parts.extend([
-            "",
-            "## 龙虎榜资金动向",
-            lhb_context,
-        ])
+    parts.extend(["", "## 龙虎榜资金动向", lhb_context or "暂无可用龙虎榜数据。"])
 
     # 盘前风向标 (fuyao 竞价筛选名单 + 当日实际表现对照; 失败为空不占段)
     if bench_context:
@@ -257,6 +269,46 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
     return "\n".join(parts)
 
 
+def _build_previous_block(overview: dict, previous: dict | None) -> str:
+    if not previous:
+        return "- 前一交易日: 本地无对应市场统计"
+    prev_amount = previous["amount"]["total"]
+    amount = overview["amount"]["total"]
+    prev_score = previous["emotion"]["score"]
+    score = overview["emotion"]["score"]
+    return (
+        f"- 前一交易日 {previous['as_of']}: A股样本成交额 {_fmt_amount(prev_amount)}，"
+        f"今日较前日 {(amount - prev_amount) / 1e8:+,.2f} 亿元；"
+        f"前日情绪 {prev_score}，今日较前日 {score - prev_score:+d} 分"
+    )
+
+
+def _recap_overviews(repo, quote_service, depth_service, as_of):
+    day = as_of or ScreenerService(repo).latest_date()
+    if day is None:
+        return {}, None
+    overview = build_market_overview(repo, quote_service, depth_service, day, live_indices=as_of is None)
+    if not (overview.get("breadth") or {}).get("total"):
+        return {}, None
+    try:
+        previous_day, = repo.execute_one("SELECT max(date) FROM kline_daily WHERE date < ?", [day])
+    except duckdb.Error:
+        logger.warning("market recap previous daily date unavailable for %s", day, exc_info=True)
+        return overview, None
+    previous = None
+    if previous_day is not None:
+        # 前日指标未就绪时仍生成当日报告，并明示缺失。
+        from app.services.daily_health import DailyIntegrityError
+
+        try:
+            previous = build_market_overview(repo, None, depth_service, previous_day)
+        except DailyIntegrityError:
+            logger.warning("market recap previous data unusable: %s", previous_day)
+        if not previous or not previous["breadth"]["total"]:
+            previous = None
+    return overview, previous
+
+
 # ================================================================
 # 摘要生成(供 meta 事件 / 历史报告 summary)
 # ================================================================
@@ -273,8 +325,9 @@ def _recap_summary(overview: dict) -> str:
     total_amount = (amt.get("total") or 0) / 1e8
 
     idx_str = "、".join(
-        f"{_INDEX_SHORT.get(i.get('name') or '', i.get('name') or '')}{(i.get('change_pct') or 0):+.2f}%"
+        f"{_INDEX_SHORT.get(i.get('name') or '', i.get('name') or '')}{_fmt_pct(i.get('change_pct'))}"
         for i in indices[:4]
+        if i.get("last_price") is not None
     ) or "指数缺失"
     return (
         f"{idx_str} | 情绪{emo.get('score',50)}({emo.get('label','—')}) | "
@@ -304,7 +357,9 @@ async def recap_market_stream(
         news: 预检索的新闻列表(P1 不传,留 None 走降级说明;P3 由 news_search 注入)。
     """
     # 1. 装配市场总览
-    overview = build_market_overview(repo, quote_service, depth_service, as_of)
+    overview, previous = await asyncio.to_thread(
+        _recap_overviews, repo, quote_service, depth_service, as_of,
+    )
     as_of_str = overview.get("as_of")
 
     if not as_of_str:
@@ -327,18 +382,18 @@ async def recap_market_stream(
 
     # 3+4. 构建 prompt + 流式调用 LLM(整体 try-except,任何异常 yield error,避免前端卡死)
     try:
+        from app.services import dragon_tiger as dragon_tiger_svc
         from app.services.ai_provider import stream_ai_text
 
-        # 龙虎榜摘要 (fuyao 专有): 拉取失败/未配置 → 空串, 复盘主流程不受影响
-        from app.services import dragon_tiger as dragon_tiger_svc
-
-        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir)
+        # 龙虎榜摘要自带实际日期及缺失原因。
+        day = date.fromisoformat(as_of_str)
+        lhb_ctx = await asyncio.to_thread(dragon_tiger_svc.build_recap_context, repo.store.data_dir, day)
 
         # 盘前风向标摘要 (fuyao 专有): 失败/未配置 → 空串
         from app.services import auction_benchmark as auction_benchmark_svc
 
-        bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)
-        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx)
+        bench_ctx = await asyncio.to_thread(auction_benchmark_svc.build_recap_context, repo.store.data_dir, day)
+        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx, previous)
         got_content = False
         async for delta in stream_ai_text(
             [
@@ -353,7 +408,7 @@ async def recap_market_stream(
             got_content = True
             yield json.dumps({"type": "delta", "content": delta}, ensure_ascii=False)
 
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.exception("AI market recap failed for %s: %s", as_of_str, e)
         yield json.dumps({"type": "error", "message": f"AI 复盘失败: {e}"}, ensure_ascii=False)
         return

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 
 import pytest
 
@@ -93,6 +94,7 @@ def _patch_scheduled_review(monkeypatch, pushed: list, archived: list):
         return "正文", {"as_of": "2026-07-18", "emotion_label": "中性"}
 
     monkeypatch.setattr("app.secrets_store.get_ai_key", lambda: "sk-test")
+    monkeypatch.setattr("app.services.market_recap_reports.list_reports", lambda: archived)
     monkeypatch.setattr(daily_pipeline, "_stream_review_with_retry", _fake_stream)
     monkeypatch.setattr(
         "app.services.market_recap_reports.save_report",
@@ -113,7 +115,7 @@ def test_scheduled_review_manual_archives_without_push(monkeypatch):
     _patch_scheduled_review(monkeypatch, pushed, archived)
     preferences.set_review_push_mode("manual")
 
-    asyncio.run(daily_pipeline._run_scheduled_review(None))
+    asyncio.run(daily_pipeline._run_scheduled_review(None, date(2026, 7, 18)))
 
     # manual 模式: 归档发生, 但不外发
     assert len(archived) == 1
@@ -128,7 +130,8 @@ def test_scheduled_review_auto_pushes(monkeypatch):
     _patch_scheduled_review(monkeypatch, pushed, archived)
     preferences.set_review_push_mode("auto")
 
-    asyncio.run(daily_pipeline._run_scheduled_review(None))
+    asyncio.run(daily_pipeline._run_scheduled_review(None, date(2026, 7, 18)))
+    asyncio.run(daily_pipeline._run_scheduled_review(None, date(2026, 7, 18)))
 
     # auto 模式: 归档并外发
     assert len(archived) == 1
