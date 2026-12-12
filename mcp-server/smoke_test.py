@@ -71,6 +71,7 @@ def main() -> None:
         calls = [
             ("search_instrument", {"query": "600519", "limit": 2}, "贵州茅台"),
             ("get_minute_kline", {"symbol": "600519.SH"}, "datetime"),
+            ("get_financials", {"symbol": "600519.SH", "table": "metrics"}, "eps_basic"),
             ("get_market_overview", {}, "as_of"),
             ("get_regime_state", {}, "row"),
         ]
