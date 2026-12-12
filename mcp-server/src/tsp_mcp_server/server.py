@@ -78,6 +78,25 @@ if _has("read:market"):
         return _call("GET", "/api/index/daily", params={"symbol": symbol, "days": days})
 
     @mcp.tool()
+    def get_minute_kline(symbol: str, date: str | None = None) -> str:
+        """标的分钟K (单个交易日, 默认最新): datetime/open/high/low/close/volume/amount。
+        已知边界: 部分数据源 amount 字段可能为空 (None)。"""
+        params: dict = {"symbol": symbol}
+        if date:
+            params["date"] = date
+        return _call("GET", "/api/kline/minute", params=params)
+
+    @mcp.tool()
+    def get_financials(symbol: str, table: str = "metrics") -> str:
+        """标的财务数据, 返回 {"data": [...]} (含 period_end/announce_date)。
+        table: metrics=核心指标(eps/roe/roa/毛利率/净利率/营收净利同比等) |
+        income=利润表(revenue/operating_cost/operating_profit/net_income等) |
+        balance-sheet=资产负债表(total_assets/total_liabilities/total_equity等) |
+        cash-flow=现金流量表(经营/投资/筹资现金流/capex) |
+        shares=历史股本 (本地未同步的表返回空 data)。"""
+        return _call("GET", f"/api/financials/{table}", params={"symbol": symbol})
+
+    @mcp.tool()
     def get_market_overview() -> str:
         """市场总览: 快照日期、涨跌家数、成交额、涨停/连板统计、情绪指标、行情源状态。"""
         return _call("GET", "/api/overview/market")

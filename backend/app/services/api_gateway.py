@@ -34,6 +34,9 @@ _RULES: list[tuple[str, str, str]] = [
     ("GET", "/api/index/minute", "read:market"),
     ("GET", "/api/overview/market", "read:market"),
     ("GET", "/api/screener/market-snapshot", "read:market"),
+    # 财务数据读取 (GET 只读面: metrics/income/balance-sheet/cash-flow/shares/status/reports;
+    # POST sync/analyze 仍不开放)。端点内另有 Cap.FINANCIAL/自定义财务源门控。
+    ("GET", "/api/financials/", "read:market"),
     # read:ext — 扩展数据读取 (Key 状态子路径除外, 属管理面)
     ("GET", "/api/ext-data/schema-all", "read:ext"),
     ("GET", "/api/ext-data/schema/", "read:ext"),

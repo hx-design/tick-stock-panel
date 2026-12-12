@@ -53,6 +53,10 @@ def test_required_scope_mapping():
     assert f("GET", "/api/kline/daily/latest") == "read:market"
     assert f("GET", "/api/kline/minute-range") == "read:market"
     assert f("POST", "/api/kline/daily-batch") is None          # 管理面
+    assert f("GET", "/api/financials/metrics") == "read:market"   # 财务只读面
+    assert f("GET", "/api/financials/balance-sheet") == "read:market"
+    assert f("POST", "/api/financials/sync/metrics") is None      # 同步触发仍属管理面
+    assert f("POST", "/api/financials/analyze") is None           # AI 分析触发不开放
     assert f("GET", "/api/ext-data/ext_fuyao_hot/rows") == "read:ext"
     assert f("GET", "/api/ext-data/ext_fuyao_hot/api-key") is None  # Key 状态不外露
     assert f("POST", "/api/ext-data/ext_fuyao_hot/ingest") == "write:ext"  # 程序化写入
@@ -89,6 +93,10 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     @app.get("/api/kline/daily")
     def market():
         return {"ok": True}
+
+    @app.get("/api/financials/metrics")
+    def financials():
+        return {"data": []}
 
     @app.get("/api/ext-data/x/rows")
     def ext():
@@ -164,6 +172,11 @@ def test_gateway_401_403_200_matrix(client: TestClient, tmp_path: Path):
     assert r.status_code == 200
     assert r.headers.get("X-RateLimit-Limit") == "120"
     assert int(r.headers["X-RateLimit-Remaining"]) < 120
+    # 200: read:market 覆盖财务只读面; 反向 read:ext 不够
+    assert client.get("/api/financials/metrics", headers=hdr).status_code == 200
+    _, ext_token = api_tokens.create_token(tmp_path, "扩展", ["read:ext"])
+    ext_hdr = {"Authorization": f"Bearer {ext_token}"}
+    assert client.get("/api/financials/metrics", headers=ext_hdr).status_code == 403
 
 
 def test_gateway_scope_grants_endpoint(client: TestClient, tmp_path: Path):
