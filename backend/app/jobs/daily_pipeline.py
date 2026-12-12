@@ -1215,8 +1215,8 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
             logger.info("scheduled review skipped: AI key not configured")
             return
 
-        if any(r.get("scheduled") and r.get("as_of") == as_of.isoformat()
-               for r in market_recap_reports.list_reports()):
+        scheduled = [r for r in market_recap_reports.list_reports() if r.get("scheduled")]
+        if any(r.get("as_of") == as_of.isoformat() for r in scheduled):
             logger.info("scheduled review already archived: as_of=%s", as_of)
             return
 
@@ -1233,6 +1233,25 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
                     {"type": "error", "message": "复盘生成失败,请稍后手动重试"},
                     ensure_ascii=False))
             return
+
+        from app.services import recap_seats
+
+        section = ""
+        if repo is not None:
+            previous = next((r.get("created_at") for r in scheduled
+                             if (r.get("as_of") or "") < as_of.isoformat()), None)
+            try:
+                section = await asyncio.wait_for(
+                    asyncio.to_thread(recap_seats.build_section, repo, as_of, previous), 2,
+                )
+            except TimeoutError:
+                section = f"{recap_seats.HEADING}\n\n本地席位追踪读取超时，明细见 TSP 扩展数据。"
+        if section:
+            addition = "\n\n" + section
+            content += addition
+            if quote_service:
+                quote_service.push_review_event(json.dumps(
+                    {"type": "delta", "content": addition}, ensure_ascii=False))
 
         # 自动任务标记用于防止调度改点后重复归档和推送。
         market_recap_reports.save_report({
@@ -1255,7 +1274,7 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
         # 由用户对当日报告显式确认后才推; auto 时保持既有自动推送行为。
         # 失败静默降级, 不影响已归档的报告。
         if _prefs.get_review_push_mode() == "auto":
-            _maybe_push_review(content, meta)
+            _maybe_push_review(content, {**meta, "seat_section": section} if section else meta)
     except Exception as e:  # noqa: BLE001
         logger.exception("scheduled review failed: %s", e)
         # 兜底: 异常时通知前端停止「生成中」状态, 避免页面卡在 streaming
@@ -1343,6 +1362,10 @@ def _maybe_push_review(content: str, meta: dict) -> None:
         emotion = f"{meta.get('emotion_label') or ''}".strip()
         as_of = meta.get("as_of") or ""
         subtitle = as_of + (f" · 情绪 {emotion}" if emotion else "")
+        section = meta.get("seat_section")
+        if section:
+            content = content.removesuffix("\n\n" + section)
+            meta = {k: v for k, v in meta.items() if k != "seat_section"}
 
         for ch in channels:
             if ch == "feishu":
@@ -1352,7 +1375,7 @@ def _maybe_push_review(content: str, meta: dict) -> None:
                     continue
                 secret = preferences.get_feishu_webhook_secret()
                 ok = webhook_adapter.send_feishu_card(
-                    url, "每日复盘", subtitle, content, secret
+                    url, "每日复盘", subtitle, content, secret, **({"tail_md": section} if section else {}),
                 )
                 logger.info("review push(feishu) %s", "sent" if ok else "failed")
             elif ch == "wecom":

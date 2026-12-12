@@ -1,0 +1,31 @@
+# 复盘游资席位追踪
+
+每日定时复盘在模型完成后读取本地席位数据，将同一节写入归档和原飞书卡片。选择范围是按复盘日回放的 TSP live 正持仓与当前「核心监控」自选组的并集。持仓股数、余额、交易记录、分组名和来源不进入席位正文、外部采集请求或模型提示。手动历史查询使用扩展数据中的公共榜单。自选组成员关系没有历史快照，历史回放应提供当日标的集合。
+
+## 安装与查询
+
+打包目录为 `packages/recap-seats`。以 `extension.yaml`、`backend/*.py` 为 ZIP 根目录内容，在「设置 → 导入与备份」预检、确认信任并安装，再重启 TSP。启动时建立「数据 → 扩展数据 → 游资席位追踪」采集配置。使用现有扩展数据调度，在交易日 15:28–21:30 内每 25 分钟检查，成功分区跳过重复下载。每次至多补一个最近十个交易日内的漏日。收盘复盘仍按现行设置和日线就绪条件运行。
+
+- 保存路径为 `data/ext_data/recap_seats/timeseries/date=YYYY-MM-DD/part.parquet`，另有 `config.json`。
+- 读取 `GET /api/ext-data/recap_seats/rows?date=YYYY-MM-DD&filter=symbol:002642.SZ`。可使用 `start_date`、`end_date` 按区间查询，或用 `filter=seat:席位原名`、`filter=alias:游资标签` 过滤。
+- 插件的本地 CLI 默认只读分区。以下命令从插件目录运行，使用 TSP 后端虚拟环境，将 `PYTHONPATH` 指向 TSP 的 `backend` 路径并指定实际数据目录。
+
+```sh
+python -m backend.cli --data-dir /path/to/tsp/data --date 2026-12-11 --symbol 002642
+python -m backend.cli --data-dir /path/to/tsp/data --seat 章盟主
+python -m backend.cli --web daily --date 2026-12-11 --symbol 002642
+python -m backend.cli --web flow --seat 章盟主
+python -m backend.cli --web profile --seat 江苏路
+```
+
+`--web` 显式读取单个公开页面，查询条件在本地过滤。个人研究用。大波浪流水当前只配置已核对的章盟主地址。股叉叉画像保留页面统计区间、上榜次数及 1/3/5 日标的收盘表现，两个不同营业部原名分别返回。最新画像只供查询，不回填历史报告。
+
+## 数据与时间口径
+
+- [扶摇](https://fuyao.aicubes.cn/docs)提供全市场龙虎榜、机构合计与游资标签。扶摇没有交易所营业部原名或买卖双榜，所以没有匹配明细的标签只能显示其披露净额。
+- [深交所交易公开信息](https://www.szse.cn/disclosure/deal/public/)提供深市原席位、买卖额、原因和异常期间。两侧和同期间重榜按原名及同笔金额去重，保留匿名机构的可观察重数。单日榜和多日榜独列。上海、北京当前只覆盖扶摇可得的公开标签和合计。
+- [牛牛股日期页](https://niuniugu.cn/seo/seats/)的公开静态路径允许抓取，按日补头部席位流水，不叠加排行或其他分组汇总。日期或页面结构对不上时丢弃该补充，完整披露仍可保存。仅在简称与原席位及净额对得上时使用其标签。
+- [大波浪](https://www.yyqyx.com/hot-money/zhangmengzhu)和[股叉叉](https://guchacha.com/seats)提供公开流水与画像查询。网页金额可能已四舍五入或聚合。扶摇标签按同股、同期间净额唯一对应时才附到原席位，保留对应来源。标签不是个人身份认定。
+- [恢恢量化](https://www.hhxg.top/youzi.html)说明其数据经 Tushare，约 20:30 更新，官方自动化权限需订阅。[准上市](https://www.zhunshangshi.com/hm/)声明次日上午 09:00 前完成整理，日表合并机构且不含榜期。[CodeClawBot](https://www.codeclawbot.com/disclaimer)限制未许可抓取原创内容。[KlineShare](https://data.klineshare.cn/docs/topics/#lhb)龙虎榜接口需授权。新浪与上述站点可作人工交叉核对。
+- 隔日转卖以相邻交易日都披露同股、同席、单日榜为样本。以首日净买的可配对次数为分母。缺榜、跨期间和金额冲突不纳入。不同原因披露同席不同金额时，只给所见净额区间，不把不同披露相加。没有席位成交股数，无法算席位成本、余仓和持有周期。
+- 未发布、取数失败、已取得榜单但个股未上榜分别显示。未齐时保留原复盘发送条件，显示最近本地披露日。补到的分区立即可查，随后复盘按所属日回看。采集不生成复盘、不修改旧归档，也不发送第二张卡片。历史回读不能证明自然日首次可见时刻。

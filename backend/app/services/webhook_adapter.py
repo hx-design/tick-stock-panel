@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 # 单次推送最长字符 (飞书单条文本消息上限 30KB, 这里保守截断避免刷屏)
 _MAX_LEN = 500
 
-# 卡片消息正文最长字符 (飞书 interactive 卡片上限 30KB, 保守留余量给标题/结构)
-_CARD_MAX_LEN = 28000
+# 飞书自定义机器人请求体上限 20 KB，预留签名字段。
+_CARD_MAX_BYTES = 20000 - 128
 
 # 企业微信群推送 Webhook markdown 消息上限 4096 字节 (非字符; 中文每字 3 字节),
 # 留余量给标题、格式符及截断提示行。
@@ -64,12 +64,6 @@ def _gen_sign(timestamp: str, secret: str) -> str:
         digestmod=hashlib.sha256,
     ).digest()
     return base64.b64encode(hmac_code).decode("utf-8")
-
-
-def _truncate_card(text: str) -> str:
-    """截断卡片正文 (留余量给标题与卡片结构)。"""
-    text = (text or "").strip()
-    return text[:_CARD_MAX_LEN] + ("…" if len(text) > _CARD_MAX_LEN else "")
 
 
 def _truncate_to_bytes(text: str, max_bytes: int, suffix: str = "…") -> str:
@@ -173,11 +167,13 @@ def send_feishu(webhook_url: str, title: str, body: str, secret: str = "", max_a
     return _post_feishu(webhook_url, payload, secret, max_attempts)
 
 
-def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, secret: str = "") -> bool:
+def send_feishu_card(
+    webhook_url: str, title: str, subtitle: str, body_md: str, secret: str = "", *, tail_md: str = "",
+) -> bool:
     """推送一条 interactive 卡片消息到飞书群推送 Webhook —— 用 lark_md 渲染完整 markdown 报告。
 
     飞书「自定义机器人」webhook 不支持文件附件, 但 interactive 卡片的 lark_md 元素
-    可渲染 markdown, 能承载完整复盘报告(通常 2-5KB, 远小于卡片 30KB 上限)。
+    可渲染 markdown。超长复盘优先保留末节，全文仍可在归档查阅。
 
     Args:
         webhook_url: 飞书自定义机器人 Webhook 地址
@@ -185,6 +181,7 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
         subtitle:    副标题 (加粗显示, 如日期/情绪标签; 留空则省略)
         body_md:     卡片正文 markdown (报告全文)
         secret:      签名密钥 (启用签名校验时必填)
+        tail_md:     需与正文同卡显示的末节
 
     Returns:
         True=成功送达, False=失败或 URL 非法。
@@ -193,7 +190,6 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
     if not is_valid_feishu_url(webhook_url):
         return False
 
-    body = _truncate_card(body_md)
     elements: list[dict] = []
     if subtitle.strip():
         elements.append({
@@ -201,10 +197,12 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
             "text": {"tag": "lark_md", "content": f"**{subtitle.strip()}**"},
         })
         elements.append({"tag": "hr"})
-    elements.append({
-        "tag": "div",
-        "text": {"tag": "lark_md", "content": body},
-    })
+    body = {"tag": "lark_md", "content": ""}
+    elements.append({"tag": "div", "text": body})
+    if tail_md:
+        elements.extend([{"tag": "hr"}, {"tag": "div", "text": {
+            "tag": "lark_md", "content": _truncate_to_bytes(tail_md, 5000, "\n…详见 TSP 复盘归档。"),
+        }}])
 
     payload: dict = {
         "msg_type": "interactive",
@@ -217,6 +215,20 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
             "elements": elements,
         },
     }
+    body_md = body_md.strip()
+    lo, hi = 0, len(body_md)
+    while lo < hi:
+        limit = (lo + hi + 1) // 2
+        body["content"] = body_md[:limit] + ("\n…详见 TSP 复盘归档。" if limit < len(body_md) else "")
+        size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if size <= _CARD_MAX_BYTES:
+            lo = limit
+        else:
+            hi = limit - 1
+    body["content"] = body_md[:lo] + ("\n…详见 TSP 复盘归档。" if lo < len(body_md) else "")
+    if tail_md:
+        # A webhook timeout can arrive after delivery. The archived report is already available.
+        return _post_feishu(webhook_url, payload, secret, max_attempts=1)
     return _post_feishu(webhook_url, payload, secret)
 
 
