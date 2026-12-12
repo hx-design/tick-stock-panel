@@ -12,6 +12,7 @@ import polars as pl
 from app.market_time import CN_TZ
 from app.services.dragon_tiger import _local_trading_days
 from app.services.ext_data import ExtConfigStore
+from app.services.recap_capital import render_capital
 from app.services.recap_seat_labels import CONNECT_SEATS, needs_label_display, seat_caption
 
 CONFIG_ID = "recap_seats"
@@ -72,8 +73,17 @@ def build_section(repo, target: date, last_archive: str | None = None) -> str:
             if moment.tzinfo is None:
                 moment = moment.replace(tzinfo=CN_TZ)
             recovered = {day for day, path in paths.items() if day < target and path.stat().st_mtime > moment.timestamp()}
-        return render(target, days, rows, symbols, repo.get_name_map(sorted(symbols)),
-                      _missing_status(config, target), recovered)
+        names = repo.get_name_map(sorted(symbols))
+        section = render(target, days, rows, symbols, names, _missing_status(config, target), recovered)
+        try:
+            funds = render_capital(data_dir, target, days, rows, symbols, names)
+        except Exception as error:  # noqa: BLE001 — funds failures must not suppress the seat section
+            logger.warning("复盘资金与大宗读取失败 (%s)", type(error).__name__)
+            funds = "### 热门股资金与大宗\n本地资金与大宗读取失败。"
+        if not funds:
+            return section
+        heading, _, content = section.partition("\n\n")
+        return f"{heading}\n\n{funds}\n\n### 龙虎榜席位\n{content}"
     except Exception as error:  # noqa: BLE001 — optional public section must not block the report
         logger.warning("复盘席位追踪读取失败 (%s)", type(error).__name__)
         return f"{HEADING}\n\n本地席位追踪取数失败。"

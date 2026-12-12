@@ -15,7 +15,7 @@ from app.services.dragon_tiger import _local_trading_days, get_dragon_tiger
 from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig, rows_to_parquet
 from app.services.recap_seats import CONFIG_ID, partition_path
 
-from . import web
+from . import capital, web
 from .shenzhen import UnpublishedError, fetch_seats
 
 EXTENSION_ID = "tsp.recap-seats"
@@ -146,6 +146,11 @@ class SeatCollector(ExtCollector):
         day, data_dir = context.target_date, context.data_dir
         if day > cn_today():
             return ExtCollectorResult(skipped_reason="龙虎榜尚未发布")
+        if not context.is_test and context.config_id == CONFIG_ID:
+            try:
+                capital.collect_scheduled(data_dir, day)
+            except Exception as error:  # noqa: BLE001 — isolate capital storage from the leaderboard
+                logger.warning("复盘资金与大宗采集失败 (%s)", type(error).__name__)
         config = ExtConfigStore(data_dir).get(context.config_id)
         if not context.is_test and day == cn_today() and config:
             # 单次至多补一个漏日，优先请求当日榜。
@@ -178,6 +183,7 @@ def setup(registrar) -> None:
 
 def startup(context) -> None:
     store = ExtConfigStore(context.data_dir)
+    capital.configure(context.data_dir)
     if store.get(CONFIG_ID) is None:
         store.upsert(ExtConfig(
             CONFIG_ID, "游资席位追踪", "timeseries",

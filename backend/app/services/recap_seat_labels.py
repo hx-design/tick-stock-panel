@@ -7,6 +7,9 @@ import re
 _NIUNIU = "https://niuniugu.cn/seo/seats/dept/"
 _KAIYUAN = "开源证券股份有限公司西安西大街证券营业部"
 _LABELS = {
+    "国泰海通证券股份有限公司上海长宁区江苏路证券营业部": (
+        "章盟主", "大波浪数据", "https://www.yyqyx.com/hot-money/zhangmengzhu",
+    ),
     "国盛证券股份有限公司宁波桑田路证券营业部": (
         "宁波桑田路", "牛牛股", _NIUNIU + "10456710",
     ),

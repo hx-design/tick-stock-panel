@@ -1,0 +1,127 @@
+"""Store capital snapshots with the existing seat collector's schedule."""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from datetime import date, time
+
+from app.market_time import cn_now, cn_today
+from app.services.dragon_tiger import _local_trading_days
+from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig, rows_to_parquet
+from app.services.recap_capital import CAPITAL_ID, activity, read_day
+
+from . import capital_sources as sources
+
+logger = logging.getLogger(__name__)
+_FIELDS = (
+    ("row_id", "string", "记录号"), ("date", "string", "数据日"), ("stock", "string", "证券名称"),
+    ("kind", "string", "记录类型"), ("source", "string", "来源"), ("source_url", "string", "来源地址"),
+    ("rank", "int", "来源榜名次"), ("net", "float", "大单及超大单净额（元）"),
+    ("large_net", "float", "大单净额（元）"), ("super_large_net", "float", "超大单净额（元）"),
+    ("amount", "float", "成交额（元）"), ("change", "float", "涨跌幅（小数）"),
+    ("turnover", "float", "换手率（小数）"), ("close", "float", "收盘价（元）"),
+    ("buyer", "string", "买方营业部"), ("seller", "string", "卖方营业部"),
+    ("method", "string", "大宗成交类型"), ("quantity", "float", "大宗股数"),
+    ("price", "float", "大宗成交价（元）"),
+)
+_STAGES = ("rank", "block_sz", "block_sh")
+
+
+def configure(data_dir) -> ExtConfig:
+    store = ExtConfigStore(data_dir)
+    config = store.get(CAPITAL_ID)
+    if config is None:
+        config = ExtConfig(
+            CAPITAL_ID, "复盘资金与大宗", "timeseries",
+            [ExtField(name, dtype, label) for name, dtype, label in _FIELDS],
+            description="公开市场资金截面、分档补充和沪深大宗。由游资席位追踪同次采集。",
+            pull=PullConfig(time_field="row_id", enabled=False),
+        )
+        store.upsert(config, keep_strategy_cache=True)
+    return config
+
+
+def _completed(rows: list[dict]) -> set[str]:
+    return {row["kind"].removeprefix("coverage_") for row in rows if row["kind"].startswith("coverage_")}
+
+
+def sync_day(root, day: date, config: ExtConfig) -> dict:
+    """Each source publishes its own complete batch. A failure leaves existing rows intact."""
+    if day > cn_today():
+        return {}
+    saved = read_day(root, day)
+    complete = _completed(saved)
+    report = {}
+    iso = day.isoformat()
+    for kind, fetch in zip(_STAGES, (sources.market_ranks, sources.sz_blocks, sources.sh_blocks), strict=True):
+        if kind in complete:
+            continue
+        opening = time(15, 30) if kind == "rank" else time(17, 15)
+        if day == cn_today() and cn_now().time() < opening:
+            continue
+        try:
+            batch = fetch(day)
+            if not batch and day == cn_today():
+                report[kind] = "待披露"
+                continue
+            rows = [{**row, "row_id": f"{kind}:{i:04d}"} for i, row in enumerate(batch)]
+            rows.append({"symbol": "000001.SH", "date": iso, "kind": f"coverage_{kind}", "row_id": f"coverage:{kind}"})
+            rows_to_parquet(rows, config, root, snapshot_date=day, keep_strategy_cache=True)
+            saved.extend(rows)
+            report[kind] = len(batch)
+        except Exception as error:  # noqa: BLE001 — isolate optional sources within the scheduled review
+            logger.warning("复盘资金与大宗 %s %s (%s)", day, kind, type(error).__name__)
+            report[kind] = "取数失败"
+    return report
+
+
+def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date], *, limit: int = 8) -> None:
+    rows = read_day(root, day)
+    ranks = [r for r in rows if r["kind"] == "rank"]
+    if not ranks:
+        return
+    buy = sorted((r for r in ranks if r["net"] > 0), key=lambda row: row["rank"])[:3]
+    sell = sorted((r for r in ranks if r["net"] < 0), key=lambda row: row["rank"])[:3]
+    yesterday = read_day(root, dates[-2]) if len(dates) > 1 else []
+    prior_ranks = [r["symbol"] for r in yesterday if r["kind"] == "rank" and r["rank"] <= 20]
+    cohort = dict.fromkeys([*(r["symbol"] for r in buy + sell), *activity(root, day), *prior_ranks])
+    saved = {r["symbol"] for r in rows if r["kind"] == "flow"}
+    pending = [symbol for symbol in cohort if symbol not in saved]
+    if not pending:
+        return
+    offset = (cn_now().hour * 60 + cn_now().minute) // 25 % len(pending)
+    pending = pending[offset:] + pending[:offset]
+    sessions = {d.isoformat(): d for d in dates[-3:]}
+    batches = defaultdict(list)
+    for symbol in pending[:limit]:
+        try:
+            for r in sources.stock_flows(symbol):
+                if r["date"] in sessions:
+                    batches[sessions[r["date"]]].append({**r, "row_id": "flow"})
+        except Exception as error:  # noqa: BLE001 — one stock page may be unavailable
+            logger.info("公开活跃样本资金分档补充失败 %s (%s)", day, type(error).__name__)
+    for d, batch in batches.items():
+        old = {r["symbol"] for r in read_day(root, d) if r["kind"] == "flow"}
+        new = [r for r in batch if r["symbol"] not in old]
+        if new:
+            rows_to_parquet(new, config, root, snapshot_date=d, keep_strategy_cache=True)
+
+
+def collect_scheduled(root, day: date) -> None:
+    if day != cn_today():
+        return
+    config = ExtConfigStore(root).get(CAPITAL_ID)
+    if not config:
+        return
+    days = sorted({day, *(d for d in _local_trading_days(root) if d <= day)})[-10:]
+    result = sync_day(root, day, config)
+    for previous in reversed(days[:-1]):
+        if _completed(read_day(root, previous)) != set(_STAGES):
+            recovered = sync_day(root, previous, config)
+            if recovered:
+                logger.info("复盘资金与大宗补采 %s %s", previous, recovered)
+            break
+    _supplement_public_flow(root, day, config, days)
+    if result:
+        logger.info("复盘资金与大宗 %s %s", day, result)

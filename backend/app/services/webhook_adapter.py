@@ -201,7 +201,7 @@ def send_feishu_card(
     elements.append({"tag": "div", "text": body})
     if tail_md:
         elements.extend([{"tag": "hr"}, {"tag": "div", "text": {
-            "tag": "lark_md", "content": _truncate_to_bytes(tail_md, 5000, "\n…详见 TSP 复盘归档。"),
+            "tag": "lark_md", "content": _truncate_to_bytes(tail_md, 8000, "\n…详见 TSP 复盘归档。"),
         }}])
 
     payload: dict = {

@@ -45,7 +45,7 @@ def _install(root):
     preview = store.inspect(data)
     store.install(data, preview["digest"], preview["revision"])
     start_managed_extensions(app, ExtensionContext(BACKEND_EXTENSION_API_VERSION, root, SimpleNamespace()))
-    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.0.1"}
+    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.1.0"}
     return app.state
 
 
@@ -143,3 +143,74 @@ def test_long_feishu_card_keeps_section_and_fits_serialized_body(monkeypatch):
     assert payload["msg_type"] == "interactive"
     assert payload["card"]["elements"][-1]["text"]["content"] == section
     assert len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) < 20000
+
+
+def test_capital_uses_weighted_complete_windows_and_reports_nonlisting(tmp_path, monkeypatch):
+    from app.services import recap_capital as cap
+
+    other = "300308.SZ"
+    rows = {
+        DAY1: [{"kind": "rank", "symbol": STOCK, "stock": "荣联科技", "net": -2e7, "amount": 2e8,
+                "change": -.01, "turnover": .15, "source": "牛牛股"}],
+        DAY2: [{"kind": "rank", "symbol": STOCK, "stock": "荣联科技", "net": -1e7, "amount": 1e8,
+                "change": -.02, "turnover": .15, "source": "牛牛股"}],
+        DAY3: [
+            {"kind": "coverage_rank"}, {"kind": "coverage_block_sz"},
+            {"kind": "rank", "symbol": STOCK, "stock": "荣联科技", "net": -6e6, "amount": 3e8,
+             "change": .015, "turnover": .47, "source": "牛牛股"},
+            {"kind": "rank", "symbol": other, "stock": "中际旭创", "net": 11.48e8, "amount": 197.9e8,
+             "change": .0077, "turnover": .0444, "source": "牛牛股"},
+            {"kind": "block_sz", "symbol": other, "stock": "中际旭创", "amount": 224253200.,
+             "buyer": "机构专用", "seller": "机构专用", "method": "协议大宗", "source": "深交所"},
+        ],
+    }
+    monkeypatch.setattr(cap, "read_day", lambda _, day: rows.get(day, []))
+    lhbs = {DAY1: [_seat(DAY1, 2e4)], DAY2: [_seat(DAY2, 1e4)], DAY3: [{**_seat(DAY3, 1e4), "symbol": "600000.SH"}]}
+    output = cap.render_capital(tmp_path, DAY3, [DAY1, DAY2, DAY3, date(2026, 12, 14)],
+                                lhbs, {STOCK}, {})
+    assert "净流入 · 中际旭创+11.48亿" in output and "净流出 · 荣联科技-0.06亿" in output
+    assert "近3日未上榜观察 · 中际旭创 前一交易日缺数" in output
+    assert "3日-0.36亿（-6.0%）" in output and "5日缺数（3/5）" in output
+    assert "连续3个交易日净流出" in output
+    assert "当日未上榜，同席买卖未知" in output
+    assert "深交所协议大宗 · 中际旭创 1笔，成交+2.24亿，机构买+2.24亿、卖+2.24亿" in output
+    assert "沪市成交申报大宗暂无当日已验证分区" in output
+
+
+def test_capital_retains_complete_sources_and_retries_incomplete_source(tmp_path, monkeypatch):
+    from app.services.recap_capital import CAPITAL_ID, read_day
+
+    state = _install(tmp_path)
+    registered = state.extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    impl = sys.modules[type(registered).__module__].capital
+    config = ExtConfigStore(tmp_path).get(CAPITAL_ID)
+    assert config and not config.pull.enabled
+    calls = []
+
+    def rank(day):
+        calls.append("rank")
+        return [{"symbol": STOCK, "date": day.isoformat(), "kind": "rank", "net": 2e6}]
+
+    def incomplete(_):
+        raise ValueError("partial pagination")
+
+    def sh(_):
+        return []
+
+    monkeypatch.setattr(impl.sources, "market_ranks", rank)
+    monkeypatch.setattr(impl.sources, "sz_blocks", incomplete)
+    monkeypatch.setattr(impl.sources, "sh_blocks", sh)
+    assert impl.sync_day(tmp_path, DAY3, config)["block_sz"] == "取数失败"
+    assert {r["kind"] for r in read_day(tmp_path, DAY3)} == {"rank", "coverage_rank", "coverage_block_sh"}
+
+    def sz(day):
+        row = {"symbol": STOCK, "date": day.isoformat(), "kind": "block_sz", "amount": 8e6}
+        return [row, row.copy()]
+
+    monkeypatch.setattr(impl.sources, "sz_blocks", sz)
+    assert impl.sync_day(tmp_path, DAY3, config) == {"block_sz": 2}
+    assert not impl.sync_day(tmp_path, DAY3, config)
+    assert calls == ["rank"]
+    books = read_day(tmp_path, DAY3)
+    assert sum(r["kind"] == "block_sz" for r in books) == 2
+    assert next(r["net"] for r in books if r["kind"] == "rank") == 2e6
