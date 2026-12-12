@@ -9,6 +9,7 @@
 - 保存路径为 `data/ext_data/recap_seats/timeseries/date=YYYY-MM-DD/part.parquet`，另有 `config.json`。
 - 读取 `GET /api/ext-data/recap_seats/rows?date=YYYY-MM-DD&filter=symbol:002642.SZ`。可使用 `start_date`、`end_date` 按区间查询，或用 `filter=seat:席位原名`、`filter=alias:游资标签` 过滤。
 - 插件的本地 CLI 默认只读分区。以下命令从插件目录运行，使用 TSP 后端虚拟环境，将 `PYTHONPATH` 指向 TSP 的 `backend` 路径并指定实际数据目录。
+- 复盘与飞书用「昵称（席位简称）」并列出来源和披露原名。CLI 保留 `seat`、`alias` 及来源原字段，并输出 `seat_display`、`seat_nickname`、`seat_nickname_source`、`seat_nickname_url` 和 `seat_category`。同一席位的不同平台称呼可通过 `--seat` 查询。没有可靠昵称时显示地名简称。新标签在读取时生成，不改旧分区和旧归档，也不参与交易信号。
 
 ```sh
 python -m backend.cli --data-dir /path/to/tsp/data --date 2026-12-11 --symbol 002642
@@ -26,6 +27,7 @@ python -m backend.cli --web profile --seat 江苏路
 - [深交所交易公开信息](https://www.szse.cn/disclosure/deal/public/)提供深市原席位、买卖额、原因和异常期间。两侧和同期间重榜按原名及同笔金额去重，保留匿名机构的可观察重数。单日榜和多日榜独列。上海、北京当前只覆盖扶摇可得的公开标签和合计。
 - [牛牛股日期页](https://niuniugu.cn/seo/seats/)的公开静态路径允许抓取，按日补头部席位流水，不叠加排行或其他分组汇总。日期或页面结构对不上时丢弃该补充，完整披露仍可保存。仅在简称与原席位及净额对得上时使用其标签。
 - [大波浪](https://www.yyqyx.com/hot-money/zhangmengzhu)和[股叉叉](https://guchacha.com/seats)提供公开流水与画像查询。网页金额可能已四舍五入或聚合。扶摇标签按同股、同期间净额唯一对应时才附到原席位，保留对应来源。标签不是个人身份认定。
+- 西安西大街的「开源量化（西安系）」来自[牛牛股 10046745](https://niuniugu.cn/seo/seats/dept/10046745)。成都天府大道保留扶摇「成都系」与[牛牛股 10026897](https://niuniugu.cn/seo/seats/dept/10026897)「成都帮」，其他成都营业部独立显示。沪深股通标为互联互通通道，已核实的散户通道单列平台归类。
 - [恢恢量化](https://www.hhxg.top/youzi.html)说明其数据经 Tushare，约 20:30 更新，官方自动化权限需订阅。[准上市](https://www.zhunshangshi.com/hm/)声明次日上午 09:00 前完成整理，日表合并机构且不含榜期。[CodeClawBot](https://www.codeclawbot.com/disclaimer)限制未许可抓取原创内容。[KlineShare](https://data.klineshare.cn/docs/topics/#lhb)龙虎榜接口需授权。新浪与上述站点可作人工交叉核对。
 - 隔日转卖以相邻交易日都披露同股、同席、单日榜为样本。以首日净买的可配对次数为分母。缺榜、跨期间和金额冲突不纳入。不同原因披露同席不同金额时，只给所见净额区间，不把不同披露相加。没有席位成交股数，无法算席位成本、余仓和持有周期。
 - 未发布、取数失败、已取得榜单但个股未上榜分别显示。未齐时保留原复盘发送条件，显示最近本地披露日。补到的分区立即可查，随后复盘按所属日回看。采集不生成复盘、不修改旧归档，也不发送第二张卡片。历史回读不能证明自然日首次可见时刻。

@@ -15,6 +15,7 @@ from app.extensions.registry import BackendExtensionRegistry
 from app.services import recap_seats, webhook_adapter
 from app.services.ext_data import ExtConfigStore
 from app.services.ext_pull import fetch_and_ingest
+from app.services.recap_seat_labels import seat_label
 from fastapi import FastAPI
 
 SOURCE = Path(__file__).resolve().parents[2] / "packages" / "recap-seats"
@@ -44,7 +45,7 @@ def _install(root):
     preview = store.inspect(data)
     store.install(data, preview["digest"], preview["revision"])
     start_managed_extensions(app, ExtensionContext(BACKEND_EXTENSION_API_VERSION, root, SimpleNamespace()))
-    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.0.0"}
+    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.0.1"}
     return app.state
 
 
@@ -69,6 +70,24 @@ def test_as_of_history_and_late_board_are_date_scoped():
     assert "当日取数失败" in after and f"{DAY3} 前次披露回看" in after
     assert "转净卖" in after and "隔日再披露转卖 1/2" in after and "多日榜" in after
     assert "不可穿越" not in after
+
+
+def test_existing_rows_get_display_aliases_without_changing_disclosure_identity():
+    xian = "开源证券股份有限公司西安西大街证券营业部"
+    chengdu = "国泰海通证券股份有限公司成都天府大道证券营业"
+    row = {**_seat(DAY3, -1e4), "seat": xian}
+    chengdu_row = {**_seat(DAY3, 1e4), "seat": chengdu, "alias": "成都系", "alias_source": "扶摇"}
+    connect = {**_seat(DAY3, 3e4), "seat": "深股通专用"}
+    similar = {**_seat(DAY3, 4e4), "seat": "开源证券股份有限公司西安太华路证券营业部"}
+    assert seat_label(similar)["seat_nickname"] is None
+    assert seat_label(row)["seat_nickname_url"].endswith("/10046745")
+    assert seat_label(chengdu_row)["seat_nickname_alternative"] == "成都帮"
+    report = recap_seats.render(DAY3, [DAY3], {DAY3: [row, chengdu_row, connect, similar]},
+                               {STOCK}, {}, "")
+    assert f"开源量化（西安系）（开源证券西安西大街）〔平台量化标签〕〔牛牛股；原名 {xian}〕" in report
+    assert "成都系（国泰海通证券成都天府大道）〔扶摇；牛牛股称成都帮" in report
+    assert "深股通专用〔互联互通通道〕 净+3.0万" in report
+    assert "alias" not in row and row["seat"] == xian
 
 
 @pytest.mark.asyncio

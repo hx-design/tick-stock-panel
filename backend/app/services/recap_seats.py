@@ -12,6 +12,7 @@ import polars as pl
 from app.market_time import CN_TZ
 from app.services.dragon_tiger import _local_trading_days
 from app.services.ext_data import ExtConfigStore
+from app.services.recap_seat_labels import CONNECT_SEATS, needs_label_display, seat_caption
 
 CONFIG_ID = "recap_seats"
 HEADING = "## 游资席位追踪"
@@ -147,11 +148,13 @@ def _stock_lines(day, days, books, symbol, rows):
             org_values = {r["net"] for r in values if r["kind"] == "institution" and r["net"] is not None}
             if len(org_values) == 1:
                 parts.append(f"扶摇机构汇总净额{_money(org_values.pop())}")
-        for group in ranked[:2]:
+        displayed = ranked[:2]
+        extra = next((group for group in ranked[2:] if needs_label_display(group[0])), None)
+        if extra is not None:
+            displayed.append(extra)
+        for group in displayed:
             row = group[0]
-            name = row["seat"]
-            if row.get("alias"):
-                name += f"（{row['alias']}·{row['alias_source']}）"
+            name = seat_caption(row)
             amounts = sorted({r["net"] for r in group})
             if len(amounts) > 1:
                 parts.append(f"{name} 净额{_money(amounts[0])}至{_money(amounts[-1])}（同期间不同披露，不累加）")
@@ -168,9 +171,16 @@ def _stock_lines(day, days, books, symbol, rows):
             if related:
                 item += f"，同席 {'、'.join(related[:2])}"
             parts.append(item)
+        for seat in sorted({row["seat"] for row in seats if row["seat"] in CONNECT_SEATS}):
+            channel = [row for row in seats if row["seat"] == seat]
+            amounts = sorted({row["net"] for row in channel})
+            net = _money(amounts[0])
+            if len(amounts) > 1:
+                net += f"至{_money(amounts[-1])}（同期间不同披露）"
+            parts.append(f"{seat_caption(channel[0])} 净{net}")
         if not seats:
             parts.append("原席位明细未覆盖")
-            parts.extend(f"{t['alias']}（扶摇标签）净{_money(t['net'])}" for t in
+            parts.extend(f"{seat_caption(t)} 净{_money(t['net'])}" for t in
                          sorted(tags, key=lambda tag: (-abs(tag["net"]), tag["alias"]))[:2])
         if seats and org and ranked:
             org_net = sum(r["net"] for r in org)
@@ -183,7 +193,7 @@ def _stock_lines(day, days, books, symbol, rows):
                 and "待核实" not in (r.get("alias") or "")]
     if web_rows and not any(r["kind"] == "seat" for r in rows):
         row = max(web_rows, key=lambda r: abs(r["net"]))
-        lines.append(f"牛牛股网页补充（期间未标）{row['alias']} 净{_money(row['net'])}")
+        lines.append(f"牛牛股网页补充（期间未标）{seat_caption(row)} 净{_money(row['net'])}")
     return " / ".join(lines)
 
 
@@ -195,7 +205,7 @@ def render(
     days = sorted(d for d in days if d <= target)
     books = {day: rows for day, rows in books.items() if day in days and rows}
     latest = max(books, default=None)
-    lines = [HEADING, "", "明细见 TSP「数据 → 扩展数据 → 游资席位追踪」，按披露日查询。"]
+    lines = [HEADING, "", "昵称为平台席位标签。明细见 TSP「数据 → 扩展数据 → 游资席位追踪」。"]
     if not symbols:
         return "\n".join([*lines, "当日无追踪标的。"])
     if target not in books:

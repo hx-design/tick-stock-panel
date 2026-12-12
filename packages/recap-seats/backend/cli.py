@@ -8,6 +8,7 @@ from pathlib import Path
 
 import polars as pl
 from app.config import settings
+from app.services.recap_seat_labels import seat_label
 from app.services.recap_seats import CONFIG_ID, partition_path
 
 from . import web
@@ -40,8 +41,12 @@ def main() -> None:
                 for row in pl.read_parquet(path, glob=False).to_dicts()]
     if args.date:
         rows = [row for row in rows if row.get("date", row.get("end_date")) == args.date.isoformat()]
+    rows = [{**row, **seat_label(row)} if row.get("seat") or row.get("alias") else row for row in rows]
     if args.seat:
-        rows = [row for row in rows if any(args.seat in (row.get(k) or "") for k in ("seat", "alias"))]
+        punctuation = str.maketrans("（）", "()")
+        term = args.seat.translate(punctuation)
+        rows = [row for row in rows if any(term in (row.get(k) or "").translate(punctuation)
+                for k in ("seat", "alias", "seat_display", "seat_nickname_alternative"))]
     if args.symbol:
         rows = [row for row in rows if (row.get("symbol") or row.get("code") or "").split(".")[0]
                 == args.symbol.split(".")[0]]
