@@ -53,6 +53,7 @@ uv --directory mcp-server run --frozen python smoke_test.py
 | :--- | :--- | :--- |
 | `read:market` | `search_instrument` | 代码/名称/拼音搜标的 |
 | | `get_kline` | 标的日K (前复权) |
+| | `get_minute_kline` | 标的分钟K (单交易日, amount 可能缺失) |
 | | `get_index_kline` | 指数日K |
 | | `get_market_overview` | 涨跌家数/成交额/涨停连板/情绪 |
 | `read:analysis` | `get_regime_state` | 最新市场环境阶段 |

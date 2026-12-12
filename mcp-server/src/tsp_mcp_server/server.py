@@ -78,6 +78,15 @@ if _has("read:market"):
         return _call("GET", "/api/index/daily", params={"symbol": symbol, "days": days})
 
     @mcp.tool()
+    def get_minute_kline(symbol: str, date: str | None = None) -> str:
+        """标的分钟K (单个交易日, 默认最新): datetime/open/high/low/close/volume/amount。
+        已知边界: 部分数据源 amount 字段可能为空 (None)。"""
+        params: dict = {"symbol": symbol}
+        if date:
+            params["date"] = date
+        return _call("GET", "/api/kline/minute", params=params)
+
+    @mcp.tool()
     def get_market_overview() -> str:
         """市场总览: 快照日期、涨跌家数、成交额、涨停/连板统计、情绪指标、行情源状态。"""
         return _call("GET", "/api/overview/market")

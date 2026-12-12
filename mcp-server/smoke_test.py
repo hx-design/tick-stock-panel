@@ -70,6 +70,7 @@ def main() -> None:
         # 3. 实际调用: 搜索 + 总览 + 环境
         calls = [
             ("search_instrument", {"query": "600519", "limit": 2}, "贵州茅台"),
+            ("get_minute_kline", {"symbol": "600519.SH"}, "datetime"),
             ("get_market_overview", {}, "as_of"),
             ("get_regime_state", {}, "row"),
         ]
