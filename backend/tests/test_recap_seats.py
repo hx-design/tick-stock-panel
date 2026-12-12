@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+
 from app.extensions import BACKEND_EXTENSION_API_VERSION, ExtensionContext
 from app.extensions.packages import ExtensionPackageStore, start_managed_extensions
 from app.extensions.registry import BackendExtensionRegistry
@@ -16,7 +18,6 @@ from app.services import recap_seats, webhook_adapter
 from app.services.ext_data import ExtConfigStore
 from app.services.ext_pull import fetch_and_ingest
 from app.services.recap_seat_labels import seat_label
-from fastapi import FastAPI
 
 SOURCE = Path(__file__).resolve().parents[2] / "packages" / "recap-seats"
 DAY1, DAY2, DAY3 = [date(2026, 12, day) for day in (9, 10, 11)]
@@ -45,7 +46,7 @@ def _install(root):
     preview = store.inspect(data)
     store.install(data, preview["digest"], preview["revision"])
     start_managed_extensions(app, ExtensionContext(BACKEND_EXTENSION_API_VERSION, root, SimpleNamespace()))
-    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.1.0"}
+    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.1.1"}
     return app.state
 
 
@@ -175,6 +176,32 @@ def test_capital_uses_weighted_complete_windows_and_reports_nonlisting(tmp_path,
     assert "当日未上榜，同席买卖未知" in output
     assert "深交所协议大宗 · 中际旭创 1笔，成交+2.24亿，机构买+2.24亿、卖+2.24亿" in output
     assert "沪市成交申报大宗暂无当日已验证分区" in output
+
+
+def test_capital_history_uses_complete_single_source_and_dated_reference(tmp_path, monkeypatch):
+    from app.services import recap_capital as cap
+
+    days = [date(2026, 12, d) for d in (7, 8, 9, 10, 11)]
+    end = days[-1].isoformat()
+    history = {"kind": "flow_history", "symbol": STOCK, "net": -1e8, "amount": 2e8,
+               "source": "证券之星", "source_date": end}
+    main = {"kind": "flow", "symbol": STOCK, "net": 2e8, "amount": 2e8,
+            "source": "牛牛股", "change": 0}
+    rows = {day: [history] for day in days}
+    for day in days[-3:]:
+        rows[day].append(main)
+    rows[days[-1]].append({"kind": "industry_history", "symbol": STOCK, "industry": "软件服务",
+                           "change": -.015, "source_date": days[0].isoformat()})
+    monkeypatch.setattr(cap, "read_day", lambda _, day: rows.get(day, []))
+
+    def render(day):
+        return cap.render_capital(tmp_path, day, days, {}, {STOCK}, {})
+
+    assert "3日+6.00亿（+100.0%） / 5日-5.00亿（-50.0%，证星补录）" in render(days[-1])
+    assert "软件服务同期参考中位涨跌-1.5%" in render(days[-1])
+    assert "证星补录" not in render(days[1])
+    rows[days[0]] = []
+    assert "5日缺数（3/5）" in render(days[-1])
 
 
 def test_capital_retains_complete_sources_and_retries_incomplete_source(tmp_path, monkeypatch):

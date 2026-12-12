@@ -142,6 +142,17 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
         return ""
     rows = books[day]
     daily = {d: flow_map(items) for d, items in books.items()}
+    cutoff = day.isoformat()
+    history = {
+        d: {r["symbol"]: r for r in items
+            if r["kind"] == "flow_history" and r["source"] == "证券之星"
+            and r.get("source_date") and r["source_date"] <= cutoff
+            and r.get("net") is not None and (r.get("amount") or 0) > 0}
+        for d, items in books.items()
+    }
+    industry_refs = {r["symbol"]: f"{r['industry']}同期参考中位涨跌{r['change']:+.1%}"
+                     for r in rows if r["kind"] == "industry_history" and r.get("industry")
+                     and r.get("change") is not None and r.get("source_date") and r["source_date"] <= cutoff}
     cur = daily[day]
     prev = dates[-2] if len(dates) > 1 else None
     active = activity(root, day)
@@ -179,7 +190,8 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
                 trend = ("前一交易日缺数" if past is None else "本日新触发" if
                          abs(past["net"] / past["amount"]) < .03 or past["net"] * row["net"] < 0 else "同向延续")
                 sector = industries.get(row["symbol"])
-                context = f"{sector[0]}同业中位涨跌{sector[1]:+.1%}" if sector else "板块缺截至日快照"
+                context = (f"{sector[0]}同业中位涨跌{sector[1]:+.1%}" if sector else
+                           industry_refs.get(row["symbol"], "板块缺截至日快照"))
                 contrary = "股价与大单方向相反" if row["change"] * row["net"] < 0 else "公开大单可能来自机构或大户"
                 lines.append(f"近3日未上榜观察 · {row['stock']} {trend}，净{_money(row['net'])}"
                              f"（{row['net'] / row['amount']:+.1%}），涨跌{row['change']:+.1%}，"
@@ -196,7 +208,12 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
         stats = []
         for n in (1, 3, 5):
             net, ratio, found = flow_window(dates, daily, code, n)
-            stats.append(f"{n}日{_money(net)}（{ratio:+.1%}）" if net is not None else f"{n}日缺数（{found}/{n}）")
+            source = ""
+            if net is None:
+                net, ratio, _ = flow_window(dates, history, code, n)
+                source = "，证星补录"
+            stats.append(f"{n}日{_money(net)}（{ratio:+.1%}{source}）" if net is not None
+                         else f"{n}日缺数（{found}/{n}）")
         name = names.get(code) or cur.get(code, {}).get("stock") or code
         text = f"{name} · " + " / ".join(stats)
         if code in cur and cur[code]["change"] > 0:
@@ -205,6 +222,8 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
                 text += f"；涨价背离：大单连续{streak}个交易日净流出"
         if follow := _follow(dates, lhbs, code):
             text += f"；席位跟踪 {follow}"
+        if code in industry_refs:
+            text += f"；{industry_refs[code]}"
         lines.append(text)
 
     focus = symbols | {r["symbol"] for r in buys[:5] + sells[:5]}

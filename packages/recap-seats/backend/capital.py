@@ -8,7 +8,13 @@ from datetime import date, time
 
 from app.market_time import cn_now, cn_today
 from app.services.dragon_tiger import _local_trading_days
-from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig, rows_to_parquet
+from app.services.ext_data import (
+    ExtConfig,
+    ExtConfigStore,
+    ExtField,
+    PullConfig,
+    rows_to_parquet,
+)
 from app.services.recap_capital import CAPITAL_ID, activity, read_day
 
 from . import capital_sources as sources
@@ -24,6 +30,9 @@ _FIELDS = (
     ("buyer", "string", "买方营业部"), ("seller", "string", "卖方营业部"),
     ("method", "string", "大宗成交类型"), ("quantity", "float", "大宗股数"),
     ("price", "float", "大宗成交价（元）"),
+    ("source_date", "string", "源快照日期"), ("observed_at", "string", "核验可见时间（北京时间）"),
+    ("precision", "string", "源精度与口径"), ("industry", "string", "同期行业参考"),
+    ("sample_count", "int", "同期有效成员数"),
 )
 _STAGES = ("rank", "block_sz", "block_sh")
 
@@ -39,6 +48,12 @@ def configure(data_dir) -> ExtConfig:
             pull=PullConfig(time_field="row_id", enabled=False),
         )
         store.upsert(config, keep_strategy_cache=True)
+    else:
+        existing = {field.name for field in config.fields}
+        missing = [ExtField(name, dtype, label) for name, dtype, label in _FIELDS if name not in existing]
+        if missing:
+            config.fields.extend(missing)
+            store.upsert(config, keep_strategy_cache=True)
     return config
 
 
