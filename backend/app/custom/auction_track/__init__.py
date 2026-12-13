@@ -13,9 +13,12 @@
   不截断。9:27 分析端先读本表, 缺票回退全市场表。
 - ``ext_auction_process``: 竞价过程全量 — 交易日 09:26 一次性经数据源标准路由
   (preferences ``auction_process_data_provider`` 解析出的 provider, 当前
-  eltdx_rpc 插件 → 本机 eltdx-gateway 通达信 0x056A) 拉同款候选名单每票完整
+  eltdx_rpc 插件 → 本机 eltdx-gateway 通达信 0x056A) 拉候选名单每票完整
   09:15-09:25 秒级过程 (指示价/虚拟匹配量/未匹配量及方向) + 09:25 正式撮合行,
   逐笔落盘。
+  collector_params ``all_market=true`` 扩全市场: instruments 全 A 股正股,
+  池票排前优先落盘 (9:27 名单读分区时池票已在), 其余按代码序
+  实测 ~3.5 分钟落齐, 单票失败退避重试 1 次。
   fuyao 末笔 39.8% 与开盘偏差>0.5% (审计 2026-12-10), 本表为权威过程源;
   fuyao 双表保留对照。
 
@@ -52,7 +55,7 @@ from app.extensions import (
 from app.extensions.market_access import CoreMarketAccess
 from app.market_time import CN_TZ, cn_now
 from app.services import strategy_cache, watchlist
-from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig
+from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig, rows_to_parquet
 from app.services.trading_day import announced_weekday_closures
 
 logger = logging.getLogger(__name__)
@@ -555,6 +558,17 @@ PROCESS_EXT_CONFIG_ID = "ext_auction_process"
 PROCESS_WORKERS = 4            # 30-40 只 4 线程实测 ~0.7s, 富余极大
 PROCESS_DEADLINE_S = 25.0      # 9:26:25 截止, 给 9:27 名单留余量; 超时名单降级注明
 
+# 全量模式 (collector_params.all_market=true): 全市场 ~5.9k 只 ÷ 4 线程不加
+# 人为延迟, 实测 (2026-12-11 历史日 5898 只) 215.7s 完成, 正常票零失败 —
+# 日志中的网关 502 全部集中在停牌/退市票的撮合查询 (确定性失败, 限速重跑
+# 同一批票复现, 与负载无关), 不按负载处理。预算 330s = 实测 + 重试退避余量,
+# 全量约 09:29:30 落齐。
+# 分块落盘: 池名单排前, 池票拉完立即落盘一次 (9:27 名单读分区时池票已在,
+# ~09:26:02 前完成), 之后每 1500 只落一次 (断点粒度), 收尾由框架统一合并写。
+PROCESS_ALL_MARKET_DEADLINE_S = 330.0
+PROCESS_RETRY_BACKOFF_S = 1.0       # 全量模式单票失败退避后重试 1 次 (池模式不重试)
+PROCESS_ALL_MARKET_FLUSH_EVERY = 1500
+
 # 取数走数据源标准路由 (与 /api/auction/process 同一条): preferences
 # auction_process_data_provider 解析出的 provider (当前 eltdx_rpc → 本机
 # eltdx-gateway 0x056A)。过程点窗口 [09:15:00, 09:25:00) / 撮合行口径由
@@ -607,6 +621,33 @@ def _fetch_process_one(
     return rows
 
 
+def _all_market_symbols(
+    data_dir: Path, pool_symbols: list[str],
+) -> tuple[list[str], str | None]:
+    """全市场 A 股正股名单 (instruments 表, 剔 ETF/指数): 池票在前、其余按代码序在后。
+
+    instruments 表缺失/不可读是独立错误态 (fail-closed), 不静默退回池名单 —
+    全量模式承诺的是全市场覆盖, 覆盖不到必须报出来。
+    """
+    import polars as pl
+
+    parts = sorted((data_dir / "instruments").rglob("*.parquet"))
+    if not parts:
+        return [], f"instruments 表缺失 ({data_dir / 'instruments'}), 无法构造全市场名单"
+    try:
+        df = pl.read_parquet([str(p) for p in parts], columns=["symbol"])
+        universe = {
+            str(s).strip().upper()
+            for s in df["symbol"].cast(pl.Utf8).to_list()
+            if s and _is_a_share_stock_symbol(str(s).strip().upper())
+        }
+    except Exception as e:  # noqa: BLE001 — 读表失败整体 fail-closed
+        return [], f"instruments 表读取失败: {e.__class__.__name__}: {e}"
+    pool = set(pool_symbols)
+    # 池票无条件保留在前 (instruments 暂缺的新票也要采), 其余按代码序
+    return [*pool_symbols, *sorted(universe - pool)], None
+
+
 class AuctionProcessCollector(ExtCollector):
     """9:26 竞价过程一次性采集器 (eltdx 0x056A + 09:25 撮合, 逐笔落盘)。"""
 
@@ -616,27 +657,43 @@ class AuctionProcessCollector(ExtCollector):
         "auction_process_data_provider, 当前 eltdx_rpc 插件 → eltdx-gateway 0x056A) "
         "拉取候选名单 (与 ext_auction_track_pool 同源: 双池快照∪策略缓存∪自选∪附加) "
         "每票完整 09:15-09:25 秒级竞价过程 (指示价/虚拟匹配量/未匹配量及方向) + "
-        "09:25 正式撮合行; 过程逐笔一行, 幂等重拉 (同 symbol+time 去重覆盖)"
+        "09:25 正式撮合行; 过程逐笔一行, 幂等重拉 (同 symbol+time 去重覆盖); "
+        "collector_params.all_market=true 切全市场模式: instruments 全 A 股正股, "
+        "池票排前优先落盘 (9:27 名单可读), 其余按代码序, 预算 330s, "
+        "单票失败退避重试 1 次 (需 pull.timeout_seconds ≥ 400)"
     )
     default_mode = "timeseries"
     default_fields = PROCESS_FIELDS
     params_schema: ClassVar[Mapping[str, Any]] = {
         # 取数走标准路由 (设置 → 数据源 → 竞价过程), 无网关地址参数;
-        # pool_state_json / extra_symbols 由 resolve_pool_symbols 读取, 同池表
+        # pool_state_json / extra_symbols 由 resolve_pool_symbols 读取, 同池表;
+        # all_market: true = 全市场 A 股正股 (instruments 表, 池票排前)
     }
 
     def collect(self, context: ExtCollectorContext) -> ExtCollectorResult:
-        symbols, pool_errors = resolve_pool_symbols(context.data_dir, context.params, context.target_date)
-        if not symbols:
+        all_market = bool(context.params.get("all_market"))
+        pool_symbols, pool_errors = resolve_pool_symbols(context.data_dir, context.params, context.target_date)
+        if not pool_symbols:
             if pool_errors:
                 raise RuntimeError("；".join(pool_errors))
             return ExtCollectorResult(rows=(), skipped_reason="双池、自选和附加名单均无 A 股正股")
+        symbols = pool_symbols
+        if all_market:
+            symbols, universe_error = _all_market_symbols(context.data_dir, pool_symbols)
+            if universe_error:
+                raise RuntimeError(universe_error)
         # 无可用源 fail-closed (对齐 /api/auction/process 的 503 语义)
         provider_name, provider = _resolve_process_provider()
-        logger.info(
-            "ext_auction_process 本轮采集名单 %d 只 (数据源 %s): %s",
-            len(symbols), provider_name, ",".join(symbols),
-        )
+        if all_market:
+            logger.info(
+                "ext_auction_process 全量模式 %d 只 (池 %d 只优先, 数据源 %s): 池名单 %s",
+                len(symbols), len(pool_symbols), provider_name, ",".join(pool_symbols),
+            )
+        else:
+            logger.info(
+                "ext_auction_process 本轮采集名单 %d 只 (数据源 %s): %s",
+                len(symbols), provider_name, ",".join(symbols),
+            )
 
         now = cn_now()
         # 历史日 (回补/手动指定 target_date): provider 走历史接口
@@ -647,21 +704,59 @@ class AuctionProcessCollector(ExtCollector):
         timed_out: list[str] = []
 
         def worker(sym: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
-            if time.monotonic() - started > PROCESS_DEADLINE_S:
+            if time.monotonic() - started > (
+                PROCESS_ALL_MARKET_DEADLINE_S if all_market else PROCESS_DEADLINE_S
+            ):
                 return sym, None, None  # 超时降级: 不再发起新请求
             try:
                 return sym, _fetch_process_one(provider, sym, trade_date=trade_date), None
-            except Exception as e:
-                return sym, None, f"{e.__class__.__name__}: {e}"
+            except Exception as e:  # noqa: BLE001 — 单票失败不吞整轮
+                if not all_market:
+                    return sym, None, f"{e.__class__.__name__}: {e}"
+                time.sleep(PROCESS_RETRY_BACKOFF_S)  # 退避重试 1 次
+                try:
+                    return sym, _fetch_process_one(provider, sym, trade_date=trade_date), None
+                except Exception as e2:  # noqa: BLE001
+                    return sym, None, f"{e2.__class__.__name__}: {e2}"
+
+        # 全量模式分块落盘: 池票拉完先落一次 (9:27 名单依赖), 之后按票数节流。
+        # 池模式不落中间盘, 行为与历史完全一致。
+        pending: list[dict[str, Any]] = []
+        flush_cfg: ExtConfig | None = None
+        last_flush_done = 0
+
+        def _flush() -> None:
+            nonlocal last_flush_done
+            if not pending:
+                return
+            if flush_cfg is None:
+                return
+            rows_to_parquet(
+                list(pending), flush_cfg, context.data_dir,
+                snapshot_date=context.target_date, keep_strategy_cache=True,
+            )
+            pending.clear()
+
+        if all_market:
+            store = ExtConfigStore(context.data_dir)
+            flush_cfg = store.get(PROCESS_EXT_CONFIG_ID) or ensure_process_config(context.data_dir)
 
         with ThreadPoolExecutor(max_workers=PROCESS_WORKERS) as ex:
-            for sym, got, err in ex.map(worker, symbols):
+            for done, (sym, got, err) in enumerate(ex.map(worker, symbols), start=1):
                 if err is not None:
                     failures.append(f"{sym}: {err}")
                 elif got is None:
                     timed_out.append(sym)
                 else:
                     rows.extend(got)
+                    if all_market:
+                        pending.extend(got)
+                if all_market and (
+                    (pool_symbols and done == len(pool_symbols))
+                    or done - last_flush_done >= PROCESS_ALL_MARKET_FLUSH_EVERY
+                ):
+                    _flush()
+                    last_flush_done = done
         elapsed = time.monotonic() - started
 
         if not rows:
@@ -673,16 +768,24 @@ class AuctionProcessCollector(ExtCollector):
         if failures:
             partial_errors.append(f"{provider_name} 过程拉取失败 {len(failures)} 只: " + "；".join(failures[:5]) + ("…" if len(failures) > 5 else ""))
         if timed_out:
-            partial_errors.append(f"9:26:25 截止未拉取 (降级): {','.join(timed_out)}")
+            deadline_note = (
+                f"全量预算 {PROCESS_ALL_MARKET_DEADLINE_S:.0f}s" if all_market else "9:26:25"
+            )
+            partial_errors.append(
+                f"{deadline_note} 截止未拉取 (降级) {len(timed_out)} 只: "
+                + ",".join(timed_out[:10]) + ("…" if len(timed_out) > 10 else "")
+            )
         got_symbols = {r["symbol"] for r in rows}
         missing = [s for s in symbols if s not in got_symbols]
         if missing:
-            partial_errors.append(f"缺 {len(missing)} 只有效数据: {','.join(missing[:10])}")
+            partial_errors.append(f"缺 {len(missing)} 只有效数据: {','.join(missing[:10])}" + ("…" if len(missing) > 10 else ""))
         n_match = sum(1 for r in rows if r["kind"] == "match")
+        mode_prefix = f"全市场 {len(symbols)} 只 (池 {len(pool_symbols)} 只优先)" if all_market else ""
         return ExtCollectorResult(
             rows=tuple(rows),
             message=(
-                f"竞价过程 {len(rows) - n_match} 逐笔 + 撮合 {n_match}/{len(symbols)} 只"
+                (mode_prefix + " " if mode_prefix else "")
+                + f"竞价过程 {len(rows) - n_match} 逐笔 + 撮合 {n_match}/{len(symbols)} 只"
                 + (f" (失败 {len(failures)}" + (f", 超时 {len(timed_out)}" if timed_out else "") + ")")
                 + f" @ {now.strftime('%H:%M:%S')} 耗时 {elapsed:.1f}s"
             ),
@@ -704,6 +807,8 @@ def build_default_process_config() -> ExtConfig:
             "每票完整 09:15-09:25 秒级竞价过程 (0x056A: 指示价/虚拟匹配量/未匹配量及方向, "
             "unmatched_dir -1=卖盘过剩 +1=买盘过剩) 与 09:25 正式撮合 (价/量/订单数); "
             "过程逐笔一行 kind=process, 撮合行 kind=match (time=09:25:00); "
+            "collector_params.all_market=true 切全市场: instruments 全 A 股正股、池票排前 "
+            "优先落盘 (9:27 名单可读), 预算 330s, 单票失败退避重试 1 次; "
             "fuyao 双表 (ext_auction_track/_pool) 保留作对照"
         ),
         fields=[ExtField(f["name"], f["dtype"], f["label"]) for f in PROCESS_FIELDS],
@@ -716,7 +821,9 @@ def build_default_process_config() -> ExtConfig:
             time_window_end="09:30",
             time_field=TIME_FIELD,
             granularity="intraday",
-            timeout_seconds=60,
+            # 全量模式 (all_market=true) 采集全程实测 ~3.5 分钟 + 收尾合并写;
+            # 池模式内部自有 25s deadline, 400s 只是外层安全网
+            timeout_seconds=400,
         ),
     )
 
