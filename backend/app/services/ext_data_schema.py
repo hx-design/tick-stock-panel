@@ -86,8 +86,8 @@ class PullConfigReq(BaseModel):
     granularity: Literal["auto", "intraday", "daily"] = "auto"
     # 鉴权方式; 请求中缺省 (None) = 保留现有配置, {"type":"none"} = 关闭鉴权
     auth: PullAuthReq | None = None
-    # 单次拉取请求超时 (秒), 默认 30 与历史行为一致; 大响应接口可调高
-    timeout_seconds: int = Field(30, ge=5, le=300)
+    # 单次拉取请求超时 (秒), 默认 30 与历史行为一致; 大响应接口可调高 (上限 600)
+    timeout_seconds: int = Field(30, ge=5, le=600)
     # ── 分页协议 (仅 GET; 页码经 query 参数传递) ──
     # 必须与本类其它字段一样显式声明: Pydantic 默认忽略未声明键, 前端保存时
     # 提交的 page_param/page_size_* 会被静默丢弃, 回读退化成单次请求。

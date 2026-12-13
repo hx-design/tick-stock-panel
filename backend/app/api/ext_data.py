@@ -90,7 +90,7 @@ class DetectUrlReq(BaseModel):
     field_map: dict[str, str] | None = None
     # 探测超时; 与 PullConfig.timeout_seconds 同口径 (默认 30 与历史行为一致),
     # 大响应接口 (如全量集合竞价 /day ~77s) 探测时需要更高超时
-    timeout_seconds: int = Field(30, ge=5, le=300)
+    timeout_seconds: int = Field(30, ge=5, le=600)
 
 
 # ---------------------------------------------------------------------------

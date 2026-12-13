@@ -18,6 +18,8 @@ from app.services.ext_data import PullConfig
 def test_timeout_defaults_to_30_and_roundtrips():
     assert PullConfig().timeout_seconds == 30
     assert PullConfig(timeout_seconds=90).timeout_seconds == 90
+    # 全市场竞价过程采集 (330s 内部预算) 需要 400s 外层超时
+    assert PullConfig(timeout_seconds=400).timeout_seconds == 400
 
     d = PullConfig(url="https://x", timeout_seconds=120).to_dict()
     assert d["timeout_seconds"] == 120
@@ -30,7 +32,7 @@ def test_timeout_missing_in_old_config_falls_back_to_30():
     assert PullConfig.from_dict(legacy).timeout_seconds == 30
 
 
-@pytest.mark.parametrize("bad", [0, -5, 3, 301, 9999, "abc", None])
+@pytest.mark.parametrize("bad", [0, -5, 3, 601, 9999, "abc", None])
 def test_timeout_invalid_values_normalized_to_30(bad):
     assert PullConfig(timeout_seconds=bad).timeout_seconds == 30
 

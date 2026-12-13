@@ -58,7 +58,7 @@ export function ExtDataPullPanel({ config, onSaved }: {
   // 有效超时 (5~300 归一): 按已保存配置计算, 与后端口径一致
   const savedTimeout = pull?.timeout_seconds ?? 30
   const effTimeoutSec = Number.isFinite(savedTimeout)
-    && savedTimeout >= 5 && savedTimeout <= 300
+    && savedTimeout >= 5 && savedTimeout <= 600
     ? savedTimeout : 30
 
   const scheduleSummary = pull?.schedule_time
@@ -336,7 +336,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   }
 
   // 有效超时 (5~300 归一): 后端配置、前端 fetch 的 timeoutMs 共用同一口径
-  const effTimeoutSec = Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 300 ? timeoutSec : 30
+  const effTimeoutSec = Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 600 ? timeoutSec : 30
 
   // 构建保存 payload (复用当前编辑态), enabledOverride 用于开关自动保存
   const buildPayload = (enabledOverride?: boolean) => {

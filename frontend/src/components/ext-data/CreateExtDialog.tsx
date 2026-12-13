@@ -222,7 +222,7 @@ export function CreateExtDialog({ onClose }: { onClose: () => void }) {
           schedule_day: scheduleMode === 'fixed' && schedulePeriod !== 'daily' ? scheduleDay : null,
           schedule_trading_only: scheduleTradingOnly,
           enabled: enablePull,
-          timeout_seconds: Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 300 ? timeoutSec : 60,
+          timeout_seconds: Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 600 ? timeoutSec : 60,
         })
       } else if (shouldSavePull) {
         const headers = parseJsonObject(headerStr, 'Headers')
@@ -243,7 +243,7 @@ export function CreateExtDialog({ onClose }: { onClose: () => void }) {
           schedule_day: scheduleMode === 'fixed' && schedulePeriod !== 'daily' ? scheduleDay : null,
           schedule_trading_only: scheduleTradingOnly,
           enabled: enablePull,
-          timeout_seconds: Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 300 ? timeoutSec : 30,
+          timeout_seconds: Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 600 ? timeoutSec : 30,
         })
 
         if (importNow) {
@@ -385,7 +385,7 @@ export function CreateExtDialog({ onClose }: { onClose: () => void }) {
       body: method === 'POST' && body.trim() ? body : undefined,
       response_path: responsePath.trim() || undefined,
       field_map: fieldMap,
-      timeout_seconds: Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 300 ? timeoutSec : undefined,
+      timeout_seconds: Number.isFinite(timeoutSec) && timeoutSec >= 5 && timeoutSec <= 600 ? timeoutSec : undefined,
     })
       .then((res) => {
         setUrlPreview(res)
