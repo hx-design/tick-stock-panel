@@ -1163,9 +1163,16 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
         return
     try:
         root = repo.store.data_dir
-        if (repo.latest_enriched_date() != day
-                or inspect_daily_partition(root, "kline_daily", day, deep=False)):
-            logger.warning("scheduled review inputs unavailable: stock as_of=%s", day)
+        latest_enriched = repo.latest_enriched_date()
+        stock_issue = inspect_daily_partition(root, "kline_daily", day, deep=False)
+        if latest_enriched != day or stock_issue is not None:
+            logger.warning(
+                "scheduled review inputs unavailable: stock as_of=%s (latest_enriched=%s, issue=%s, symbols=%d)",
+                day,
+                latest_enriched,
+                stock_issue.kind if stock_issue else None,
+                len(stock_issue.symbols) if stock_issue else 0,
+            )
             return
         if require_index:
             issue = inspect_daily_partition(root, "kline_index_daily", day, deep=False)

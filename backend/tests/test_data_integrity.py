@@ -775,3 +775,56 @@ def test_scan_no_false_missing_when_etf_lags_over_holiday(tmp_path, monkeypatch)
     for day in (date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)):
         _write_daily_partition(tmp_path, "kline_etf_daily", day, None)
     assert scan_recent_integrity(tmp_path, today=date(2026, 9, 28)) == []
+
+
+def test_bj_post_close_snapshot_amid_authoritative_sh_sz_is_clean(tmp_path):
+    """沪深已有盘后权威行、北交所仅留 15:00 后收盘定版(如 eltdx_rpc 不含北交所)时判干净。"""
+    part = tmp_path / "kline_daily" / f"date={FRIDAY.isoformat()}"
+    part.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["600001.SH", "000001.SZ", "920000.BJ", "920001.BJ"],
+        "date": [FRIDAY] * 4,
+        "open": [10.0, 12.0, 8.0, 9.0],
+        "high": [10.2, 12.2, 8.2, 9.2],
+        "low": [9.9, 11.9, 7.9, 8.9],
+        "close": [10.1, 12.1, 8.1, 9.1],
+        "volume": [1000.0, 2000.0, 500.0, 600.0],
+        "amount": [10100.0, 24200.0, 4050.0, 5460.0],
+        "quote_ts": [None, None, _ts_ms(FRIDAY, time(15, 0, 2)), _ts_ms(FRIDAY, time(15, 0, 2))],
+    }).write_parquet(part / "part.parquet")
+    assert di.inspect_daily_partition(tmp_path, "kline_daily", FRIDAY, deep=False) is None
+
+
+def test_bj_midday_snapshot_or_no_authoritative_rows_is_still_flagged(tmp_path):
+    """北交所盘中快照(<15:00)或整分区无权威行时仍须 fail-closed 判坏。"""
+    part = tmp_path / "kline_daily" / f"date={FRIDAY.isoformat()}"
+    part.mkdir(parents=True)
+    # 场景 1: 沪深有权威行，但北交所停在 11:30 盘中快照 -> 判坏且定位到北交所标的
+    pl.DataFrame({
+        "symbol": ["600001.SH", "920000.BJ"],
+        "date": [FRIDAY, FRIDAY],
+        "open": [10.0, 8.0],
+        "high": [10.2, 8.2],
+        "low": [9.9, 7.9],
+        "close": [10.1, 8.1],
+        "volume": [1000.0, 500.0],
+        "amount": [10100.0, 4050.0],
+        "quote_ts": [None, _ts_ms(FRIDAY, time(11, 30, 0))],
+    }).write_parquet(part / "part.parquet")
+    issue = di.inspect_daily_partition(tmp_path, "kline_daily", FRIDAY, deep=False)
+    assert issue is not None and issue.kind == "snapshot" and issue.symbols == ("920000.BJ",)
+
+    # 场景 2: 整分区无任何权威行，即便北交所已到 15:00:02 仍判坏
+    pl.DataFrame({
+        "symbol": ["920000.BJ"],
+        "date": [FRIDAY],
+        "open": [8.0],
+        "high": [8.2],
+        "low": [7.9],
+        "close": [8.1],
+        "volume": [500.0],
+        "amount": [4050.0],
+        "quote_ts": [_ts_ms(FRIDAY, time(15, 0, 2))],
+    }).write_parquet(part / "part.parquet")
+    issue2 = di.inspect_daily_partition(tmp_path, "kline_daily", FRIDAY, deep=False)
+    assert issue2 is not None and issue2.kind == "snapshot" and issue2.symbols == ("920000.BJ",)

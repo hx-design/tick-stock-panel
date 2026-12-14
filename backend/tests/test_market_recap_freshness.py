@@ -127,3 +127,43 @@ def test_index_block_uses_only_bars_from_requested_date():
     indices = market_overview_builder._index_quotes(SimpleNamespace(execute_all=read), None, DAY)
     assert (indices[0]["change_pct"], indices[0]["high"], indices[0]["amount"]) == (1, 102, 70e8)
     assert indices[1]["last_price"] is None and indices[1]["amount"] is None
+
+
+@pytest.mark.asyncio
+async def test_publish_review_inputs_accepts_bj_post_close_alongside_authoritative_sh_sz(
+    tmp_path, monkeypatch,
+):
+    """回归 2026-12-14: eltdx_rpc 覆盖沪深权威行后，北交所 15:00:02 定版不得阻塞定时复盘发布。"""
+    from app.market_time import CN_TZ
+
+    part = tmp_path / "kline_daily" / f"date={DAY.isoformat()}"
+    part.mkdir(parents=True)
+    bj_ts = int(datetime(2026, 12, 11, 15, 0, 2, tzinfo=CN_TZ).timestamp() * 1000)
+    pl.DataFrame({
+        "symbol": ["600001.SH", "000001.SZ", "920000.BJ"],
+        "date": [DAY] * 3,
+        "open": [10.0, 12.0, 8.0],
+        "high": [10.2, 12.2, 8.2],
+        "low": [9.9, 11.9, 7.9],
+        "close": [10.1, 12.1, 8.1],
+        "volume": [1000.0, 2000.0, 500.0],
+        "amount": [10100.0, 24200.0, 4050.0],
+        "quote_ts": [None, None, bj_ts],
+    }).write_parquet(part / "part.parquet")
+
+    invalidated = []
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        latest_enriched_date=lambda: DAY,
+        invalidate_enriched_asset=lambda asset: invalidated.append(asset),
+    )
+    inputs = daily_pipeline._ReviewInputs(repo)
+    monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 11, 15, 36, 43))
+
+    daily_pipeline._publish_review_inputs(repo, DAY, require_index=True)
+    await asyncio.sleep(0)
+    assert inputs.day == DAY
+    assert inputs.ready.is_set()
+    assert invalidated == ["stock"]

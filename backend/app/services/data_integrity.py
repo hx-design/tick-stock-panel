@@ -226,11 +226,17 @@ def _partition_snapshot_defects(
 
     start_ms = int(datetime.combine(day, dt_time.min, tzinfo=CN_TZ).timestamp() * 1000)
     cutoff_ms = int(datetime.combine(day, CLOSE_CUTOFF, tzinfo=CN_TZ).timestamp() * 1000)
+    # 北交所 15:00 收盘、无 15:05-15:30 盘后固定价交易; 沪深已由盘后 batch 落权威行时,
+    # 仅含沪深的日K源(如 eltdx_rpc)不会覆写北交所, 15:00 后的 close_final 定版视为有效。
+    bj_cutoff_ms = int(datetime.combine(day, dt_time(15, 0), tzinfo=CN_TZ).timestamp() * 1000)
     authoritative_rows = 0
     suspicious_rows = 0
     authoritative_symbols: set[str] = set()
     suspicious_symbols: set[str] = set()  # 窗口内实时行的 symbol (含零成交)
     active_symbols: set[str] = set()  # 窗口内且有成交的实时行 symbol
+    bj_post_close_rows = 0
+    bj_post_close_symbols: set[str] = set()
+    bj_post_close_active: set[str] = set()
 
     for path in sorted(part_dir.glob("*.parquet")):
         try:
@@ -254,27 +260,50 @@ def _partition_snapshot_defects(
             )
             if suspicious.is_empty():
                 continue
-            suspicious_rows += suspicious.height
 
             activity_columns = [
                 name for name in ("volume", "amount") if name in suspicious.columns
             ]
             if not activity_columns:
                 return None
-            active = suspicious.filter(
-                pl.any_horizontal(
-                    pl.col(name).cast(pl.Float64, strict=False).fill_null(0) > 0
-                    for name in activity_columns
-                )
-            )
             if has_symbol:
-                suspicious_symbols.update(suspicious["symbol"].drop_nulls().to_list())
+                bj_mask = (
+                    pl.col("symbol").cast(pl.Utf8, strict=False).str.ends_with(".BJ").fill_null(False)
+                    & (pl.col("quote_ts") >= bj_cutoff_ms)
+                )
+                bj_post = suspicious.filter(bj_mask)
+                non_bj_post = suspicious.filter(~bj_mask)
+            else:
+                bj_post = suspicious.head(0)
+                non_bj_post = suspicious
+
+            suspicious_rows += non_bj_post.height
+            bj_post_close_rows += bj_post.height
+
+            active_expr = pl.any_horizontal(
+                pl.col(name).cast(pl.Float64, strict=False).fill_null(0) > 0
+                for name in activity_columns
+            )
+            active = non_bj_post.filter(active_expr)
+            if has_symbol:
+                suspicious_symbols.update(non_bj_post["symbol"].drop_nulls().to_list())
                 active_symbols.update(active["symbol"].drop_nulls().to_list())
+                if not bj_post.is_empty():
+                    bj_post_close_symbols.update(bj_post["symbol"].drop_nulls().to_list())
+                    bj_post_close_active.update(
+                        bj_post.filter(active_expr)["symbol"].drop_nulls().to_list()
+                    )
             elif active.height > 0:
                 return None  # 无 symbol 列却存在成交残留, 无法定位 → 整分区保守判坏
         except Exception as e:
             logger.debug("snapshot residue scan skipped %s: %s", path, e)
             return None
+
+    if authoritative_rows == 0:
+        # 整分区尚无盘后权威行 → 仍按未完成盘后同步 fail-closed 判坏
+        suspicious_rows += bj_post_close_rows
+        suspicious_symbols |= bj_post_close_symbols
+        active_symbols |= bj_post_close_active
 
     if active_symbols:
         # 有成交残留: 只把「无权威行」的 symbol 记为缺陷; 两行兼有 = 无害滞后残留。
