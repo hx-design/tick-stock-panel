@@ -37,7 +37,7 @@ INTRADAY_FEATURES: dict[str, str] = {
 # 滚动窗口特征的窗口长度(字段名后缀 → bar 数)
 _VOL_WINDOWS = {1: "vol_ratio_1m_today", 3: "vol_ratio_3m_today", 5: "vol_ratio_5m_today"}
 
-_REQUIRED_COLS = ("symbol", "datetime", "close", "volume", "amount")
+_REQUIRED_COLS = ("symbol", "datetime", "close", "volume")
 _DAY_KEY = ["symbol", "date"]
 _SESSION_KEY = ["symbol", "date", "session"]
 
@@ -100,9 +100,26 @@ def build_feature_frame(
     cols = {"price": pl.col("close").cast(pl.Float64)}
 
     # ── 日累计特征(跨上午/下午累计) ──
-    if {"volume", "amount"}.issubset(df.columns):
-        cum_vol = pl.col("volume").cast(pl.Float64).cum_sum().over(_DAY_KEY)
-        cum_amt = pl.col("amount").cast(pl.Float64).cum_sum().over(_DAY_KEY)
+    # 分钟源允许 amount=null(如腾讯分钟源仅返回 OHLCV); 无有效成交额时
+    # 按典型价 HLC3(缺 high/low 时退化为 close) × volume 估算 bar 成交额,
+    # 分子分母同乘 100 约掉手/股单位差异, 保持与实测成交额口径连续。
+    if "volume" in df.columns:
+        vol = pl.col("volume").cast(pl.Float64)
+        cum_vol = vol.cum_sum().over(_DAY_KEY)
+        close_f = pl.col("close").cast(pl.Float64)
+        if {"high", "low"}.issubset(df.columns):
+            tp = (
+                (pl.col("high").cast(pl.Float64) + pl.col("low").cast(pl.Float64) + close_f) / 3.0
+            ).fill_null(close_f)
+        else:
+            tp = close_f
+        fallback_amt = tp * vol * 100.0
+        if "amount" in df.columns:
+            amt = pl.col("amount").cast(pl.Float64)
+            bar_amt = pl.when(amt.is_not_null() & (amt > 0)).then(amt).otherwise(fallback_amt)
+        else:
+            bar_amt = fallback_amt
+        cum_amt = bar_amt.cum_sum().over(_DAY_KEY)
         cols["vwap"] = pl.when(cum_vol > 0).then(cum_amt / (cum_vol * 100.0))
     else:
         cols["vwap"] = pl.lit(None, dtype=pl.Float64)

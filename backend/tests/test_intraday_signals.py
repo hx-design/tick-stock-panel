@@ -369,3 +369,157 @@ def test_intraday_replay_endpoint(tmp_path: Path):
             signal_id="daily_sig", start_date="2026-09-03", end_date="2026-09-04",
             symbols=[SYMBOL],
         ), request)
+
+
+# ══ 无成交额分钟源 VWAP 回退 + 日线编译静默跳过 + 实盘回放 ════════
+
+
+def test_feature_frame_vwap_fallback_when_amount_null_or_missing():
+    # amount 全 null(腾讯等分钟源常见): 用典型价 HLC3 = (high+low+close)/3 按量加权
+    df_null = _bars([10.0, 10.2, 9.8], [100.0, 200.0, 100.0]).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("amount")
+    )
+    frame_null = build_feature_frame(df_null)
+    expected_vwap = (10.0 * 100.0 + 10.2 * 200.0 + 9.8 * 100.0) / 400.0
+    assert frame_null["vwap"][2] == pytest.approx(expected_vwap)
+
+    # amount 全 0 但有成交量: 同样回退估算, 避免算出 vwap=0
+    df_zero = df_null.with_columns(pl.lit(0.0, dtype=pl.Float64).alias("amount"))
+    assert build_feature_frame(df_zero)["vwap"][2] == pytest.approx(expected_vwap)
+
+    # 完全不含 amount 列: 仍可构造特征帧并算 vwap
+    df_no_amt = df_null.drop("amount")
+    assert build_feature_frame(df_no_amt)["vwap"][2] == pytest.approx(expected_vwap)
+
+    # 成交量为 0 时保持 null(绝不把无成交伪装成 0)
+    df_zero_vol = _bars([10.0, 10.2], [0.0, 0.0]).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("amount")
+    )
+    assert build_feature_frame(df_zero_vol)["vwap"].to_list() == [None, None]
+
+
+def test_daily_compile_skips_intraday_signals_without_warning(caplog):
+    daily_sig = {
+        "id": "daily_above_ma5", "name": "站上5日线", "kind": "entry",
+        "conditions": [{"left": "close", "op": ">", "right": "field:ma5"}],
+    }
+    intraday_down = _intraday_sig(
+        id="vwap_cross_down",
+        conditions=[{"left": "price", "op": "cross_down", "right": "field:vwap"}],
+    )
+    intraday_up = _intraday_sig(
+        id="vwap_cross_up",
+        conditions=[{"left": "price", "op": "cross_up", "right": "field:vwap"}],
+    )
+    with caplog.at_level("WARNING", logger="app.strategy.custom_signals"):
+        exprs_hist = custom_signals.build_expressions([daily_sig, intraday_down, intraday_up])
+        exprs_today = custom_signals.build_expressions_prev([daily_sig, intraday_down, intraday_up], set())
+    assert list(exprs_hist.keys()) == ["csg_daily_above_ma5"]
+    assert list(exprs_today.keys()) == ["csg_daily_above_ma5"]
+    assert caplog.records == []
+
+
+def test_replay_2026_12_14_core_group_csgi_vwap_cross(monkeypatch, tmp_path):
+    """用 2026-12-14 早盘荣联/中京/九阳真实分时(amount=null)端到端回放组作用域 csgi_ 监控规则。"""
+    from app.config import settings
+    from app.services import watchlist
+    from app.strategy.monitor import MonitorRuleEngine
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    _, group = watchlist.create_group("核心监控组")
+    gid = group["id"]
+    for sym in ("002642.SZ", "002579.SZ", "002242.SZ"):
+        watchlist.add(sym, group_id=gid)
+
+    raw_samples = {
+        "002642.SZ": [
+            ("09:30", 15.1, 15.1, 15.1, 15.1, 113430.0),
+            ("09:31", 14.9, 14.9, 14.38, 14.4, 164091.0),
+            ("09:32", 14.4, 14.4, 12.88, 13.34, 172805.0),
+            ("09:33", 13.49, 13.78, 13.45, 13.5, 101823.0),
+            ("09:34", 13.63, 13.79, 13.63, 13.65, 41553.0),
+            ("09:35", 13.64, 13.82, 13.64, 13.78, 37711.0),
+            ("09:36", 13.84, 13.87, 13.78, 13.8, 30841.0),
+            ("09:37", 13.81, 13.92, 13.8, 13.83, 39506.0),
+            ("09:38", 13.81, 13.97, 13.81, 13.97, 25487.0),
+            ("09:39", 13.96, 14.09, 13.96, 14.04, 29057.0),
+            ("09:40", 14.0, 14.13, 13.93, 14.13, 24398.0),
+            ("09:41", 14.09, 14.09, 13.75, 13.79, 24213.0),
+            ("09:42", 13.8, 13.83, 13.63, 13.65, 28073.0),
+        ],
+        "002579.SZ": [
+            ("09:30", 15.77, 15.77, 15.77, 15.77, 17824.0),
+            ("09:31", 15.76, 15.76, 15.44, 15.61, 50150.0),
+            ("09:32", 15.6, 15.77, 15.59, 15.77, 31233.0),
+            ("09:33", 15.76, 15.77, 15.62, 15.63, 18428.0),
+            ("09:34", 15.67, 15.74, 15.67, 15.72, 14537.0),
+            ("09:35", 15.71, 15.8, 15.71, 15.8, 15467.0),
+        ],
+        "002242.SZ": [
+            ("09:30", 37.1, 37.1, 37.1, 37.1, 17252.0),
+            ("09:31", 37.12, 37.46, 36.39, 36.39, 41096.0),
+            ("09:32", 36.39, 37.4, 36.39, 36.9, 19438.0),
+            ("09:33", 36.8, 37.5, 36.63, 37.41, 12751.0),
+            ("09:34", 37.4, 37.4, 36.9, 37.3, 11039.0),
+            ("09:35", 37.3, 37.8, 37.3, 37.8, 8210.0),
+        ],
+    }
+    rows = []
+    for sym, bars in raw_samples.items():
+        for hhmm, op, hi, lo, cl, vol in bars:
+            rows.append({
+                "symbol": sym,
+                "datetime": datetime.fromisoformat(f"2026-12-14T{hhmm}:00"),
+                "open": op, "high": hi, "low": lo, "close": cl,
+                "volume": vol, "amount": None,
+            })
+    minute_df = pl.DataFrame(rows, schema={
+        "symbol": pl.Utf8, "datetime": pl.Datetime("us"),
+        "open": pl.Float64, "high": pl.Float64, "low": pl.Float64,
+        "close": pl.Float64, "volume": pl.Float64, "amount": pl.Float64,
+    })
+
+    intraday_defs = [
+        _intraday_sig(id="vwap_cross_down", conditions=[{"left": "price", "op": "cross_down", "right": "field:vwap"}]),
+        _intraday_sig(id="vwap_cross_up", conditions=[{"left": "price", "op": "cross_up", "right": "field:vwap"}]),
+    ]
+    engine = MonitorRuleEngine()
+    engine.set_rules([
+        {
+            "id": "klg_core_vwap_cross_down", "name": "核心组·下穿分时均价",
+            "type": "signal", "asset_type": "stock",
+            "scope": "watchlist_group", "group_id": gid, "symbols": [],
+            "logic": "and", "conditions": [{"field": "csgi_vwap_cross_down", "op": "truth"}],
+            "cooldown_seconds": 0, "enabled": True,
+        },
+        {
+            "id": "klg_core_vwap_cross_up", "name": "核心组·上穿分时均价",
+            "type": "signal", "asset_type": "stock",
+            "scope": "watchlist_group", "group_id": gid, "symbols": [],
+            "logic": "and", "conditions": [{"field": "csgi_vwap_cross_up", "op": "truth"}],
+            "cooldown_seconds": 0, "enabled": True,
+        },
+    ])
+    symbols = engine.intraday_signal_symbols("stock")
+    assert symbols == {"002642.SZ", "002579.SZ", "002242.SZ"}
+
+    evaluator = IntradaySignalEvaluator()
+    hits: dict[str, set[str]] = {"klg_core_vwap_cross_down": set(), "klg_core_vwap_cross_up": set()}
+    for minute_offset in range(13):
+        now = datetime(2026, 12, 14, 9, 31) + timedelta(minutes=minute_offset)
+        fired = evaluator.evaluate(
+            minute_df, symbols=symbols, prev_close={}, asset_type="stock",
+            now=now, signals=intraday_defs,
+        )
+        snapshot = pl.DataFrame({
+            "symbol": ["002642.SZ", "002579.SZ", "002242.SZ"],
+            "name": ["荣联科技", "中京电子", "九阳股份"],
+            "close": [14.0, 15.7, 37.0],
+            "change_pct": [0.0, 0.0, 0.0],
+        })
+        eval_df = evaluator.inject(snapshot, fired)
+        for ev in engine.evaluate(eval_df, asset_type="stock"):
+            hits[ev["rule_id"]].add(ev["symbol"])
+
+    assert hits["klg_core_vwap_cross_down"] == {"002642.SZ", "002579.SZ", "002242.SZ"}
+    assert hits["klg_core_vwap_cross_up"] == {"002642.SZ", "002579.SZ", "002242.SZ"}

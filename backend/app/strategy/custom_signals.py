@@ -419,7 +419,7 @@ def build_expressions(signals: list[dict], allow_shift: bool = True) -> dict[str
     out: dict[str, pl.Expr] = {}
     string_fields = _string_ext_fields()
     for sig in signals:
-        if sig.get("enabled") is False:
+        if sig.get("enabled") is False or sig.get("timeframe") == TIMEFRAME_INTRADAY:
             continue
         try:
             conds = sig["conditions"]
@@ -459,6 +459,8 @@ def prev_day_fields(signals: list[dict]) -> set[str]:
     """
     fields: set[str] = set()
     for sig in signals:
+        if sig.get("enabled") is False or sig.get("timeframe") == TIMEFRAME_INTRADAY:
+            continue
         for c in sig.get("conditions") or []:
             if not isinstance(c, dict):
                 continue
@@ -494,7 +496,7 @@ def build_expressions_prev(
     out: dict[str, pl.Expr] = {}
     string_fields = _string_ext_fields()
     for sig in signals:
-        if sig.get("enabled") is False:
+        if sig.get("enabled") is False or sig.get("timeframe") == TIMEFRAME_INTRADAY:
             continue
         try:
             col_name = resolve_column(sig)
