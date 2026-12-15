@@ -12,7 +12,7 @@ import polars as pl
 from app.market_time import CN_TZ
 from app.services.dragon_tiger import _local_trading_days
 from app.services.ext_data import ExtConfigStore
-from app.services.recap_capital import render_capital
+from app.services.recap_capital import render_capital, seat_market_covered
 from app.services.recap_seat_labels import CONNECT_SEATS, needs_label_display, seat_caption
 
 CONFIG_ID = "recap_seats"
@@ -48,7 +48,7 @@ def _missing_status(config, target: date) -> str:
         if last_day == target:
             if pull.last_status == "error":
                 return "取数失败，待补采"
-            if pull.last_message == "龙虎榜尚未发布":
+            if pull.last_message == "龙虎榜尚未发布" or "待披露" in (pull.last_message or ""):
                 return "未发布，待更新"
     return "待更新（本地暂无当日有效快照）"
 
@@ -101,7 +101,7 @@ def _seat_history(day, days, books, symbol, seat, net):
         amounts = {
             row["net"] for row in books.get(date_, ())
             if row["scope"] == "single" and row["kind"] == "seat"
-            and row["symbol"] == symbol and row["seat"] == seat
+            and row["symbol"] == symbol and row["seat"] == seat and row["net"] is not None
         }
         if len(amounts) == 1:
             observed.append((date_, amounts.pop()))
@@ -149,11 +149,18 @@ def _stock_lines(day, days, books, symbol, rows):
             if row["seat"] != "机构专用" and "股通专用" not in row["seat"]:
                 named[row["seat"]].append(row)
         ranked = sorted(named.values(), key=lambda group: (
-            not any(row.get("alias") for row in group), -max(abs(row["net"]) for row in group), group[0]["seat"],
+            not any(row.get("alias") for row in group),
+            -max(max(abs(row[key] or 0) for key in ("net", "buy", "sell")) for row in group),
+            group[0]["seat"],
         ))
         parts = []
-        if org:
-            parts.append(f"机构专用{len(org)}席，披露净额{_money(sum(r['net'] for r in org))}")
+        org_net = sum(r["net"] for r in org) if all(r["net"] is not None for r in org) else None
+        if org_net is None:
+            buys = sum(r["buy"] is not None for r in org)
+            sells = sum(r["sell"] is not None for r in org)
+            parts.append(f"机构专用买方{buys}条、卖方{sells}条，无法配对净额")
+        elif org:
+            parts.append(f"机构专用{len(org)}席，披露净额{_money(org_net)}")
         elif not seats:
             org_values = {r["net"] for r in values if r["kind"] == "institution" and r["net"] is not None}
             if len(org_values) == 1:
@@ -165,12 +172,16 @@ def _stock_lines(day, days, books, symbol, rows):
         for group in displayed:
             row = group[0]
             name = seat_caption(row)
-            amounts = sorted({r["net"] for r in group})
+            amounts = sorted({r["net"] for r in group if r["net"] is not None})
             if len(amounts) > 1:
                 parts.append(f"{name} 净额{_money(amounts[0])}至{_money(amounts[-1])}（同期间不同披露，不累加）")
                 continue
             item = f"{name} 买{_money(row['buy'])} 卖{_money(row['sell'])} 净{_money(row['net'])}"
-            if scope == "single" and (trend := _seat_history(day, days, books, symbol, row["seat"], row["net"])):
+            if len(group) > 1 and any(r["net"] is None for r in group):
+                item += "（同期间另有单侧披露）"
+            if scope == "single" and row["net"] is not None and (
+                trend := _seat_history(day, days, books, symbol, row["seat"], row["net"])
+            ):
                 item += f"，{trend}"
             related = sorted({
                 candidate["stock"] for candidate in books[day]
@@ -183,8 +194,8 @@ def _stock_lines(day, days, books, symbol, rows):
             parts.append(item)
         for seat in sorted({row["seat"] for row in seats if row["seat"] in CONNECT_SEATS}):
             channel = [row for row in seats if row["seat"] == seat]
-            amounts = sorted({row["net"] for row in channel})
-            net = _money(amounts[0])
+            amounts = sorted({row["net"] for row in channel if row["net"] is not None})
+            net = _money(amounts[0] if amounts else None)
             if len(amounts) > 1:
                 net += f"至{_money(amounts[-1])}（同期间不同披露）"
             parts.append(f"{seat_caption(channel[0])} 净{net}")
@@ -192,8 +203,7 @@ def _stock_lines(day, days, books, symbol, rows):
             parts.append("原席位明细未覆盖")
             parts.extend(f"{seat_caption(t)} 净{_money(t['net'])}" for t in
                          sorted(tags, key=lambda tag: (-abs(tag["net"]), tag["alias"]))[:2])
-        if seats and org and ranked:
-            org_net = sum(r["net"] for r in org)
+        if org_net and ranked:
             active = {g[0]["net"] > 0 for g in ranked if len(g) == 1 and g[0].get("alias") and g[0]["net"]}
             if len(active) == 1 and org_net and (org_net > 0) not in active:
                 parts.append("机构与已标注活跃席位方向分化，次日看有无接力")
@@ -213,7 +223,9 @@ def render(
 ) -> str:
     """Use disclosure dates only, including for explicit historical replays."""
     days = sorted(d for d in days if d <= target)
-    books = {day: rows for day, rows in books.items() if day in days and rows}
+    coverage = {day: rows for day, rows in books.items() if day in days and rows}
+    books = {day: [r for r in rows if r["kind"] != "coverage"] for day, rows in coverage.items()}
+    books = {day: rows for day, rows in books.items() if rows}
     latest = max(books, default=None)
     lines = [HEADING, "", "昵称为平台席位标签。明细见 TSP「数据 → 扩展数据 → 游资席位追踪」。"]
     if not symbols:
@@ -244,6 +256,7 @@ def render(
         if day == target:
             for code in sorted(symbols - selected.keys()):
                 recent = max((d for d, rows in books.items() if any(r["symbol"] == code for r in rows)), default=None)
-                lines.append(f"- {names.get(code, code)} {code[:6]} · 当日未上榜；窗口内最近披露 {recent or '暂无'}")
+                status = "当日未上榜" if seat_market_covered(coverage[day], code) else "当日所属交易所披露待齐"
+                lines.append(f"- {names.get(code, code)} {code[:6]} · {status}；窗口内最近披露 {recent or '暂无'}")
     lines.append("\n次日观察同席是否再披露转卖、机构与活跃席位方向是否延续。公开榜只覆盖披露成交，缺榜无法判断余仓、持有期或个人身份。")
     return "\n".join(lines)

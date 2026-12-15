@@ -91,29 +91,35 @@ def sync_day(root, day: date, config: ExtConfig) -> dict:
     return report
 
 
-def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date], *, limit: int = 8) -> None:
-    rows = read_day(root, day)
-    ranks = [r for r in rows if r["kind"] == "rank"]
-    if not ranks:
+def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date],
+                            disclosed, repeated, *, limit: int = 8) -> None:
+    if cn_now().time() < time(15, 30):
         return
-    buy = sorted((r for r in ranks if r["net"] > 0), key=lambda row: row["rank"])[:3]
-    sell = sorted((r for r in ranks if r["net"] < 0), key=lambda row: row["rank"])[:3]
-    yesterday = read_day(root, dates[-2]) if len(dates) > 1 else []
-    prior_ranks = [r["symbol"] for r in yesterday if r["kind"] == "rank" and r["rank"] <= 20]
-    cohort = dict.fromkeys([*(r["symbol"] for r in buy + sell), *activity(root, day), *prior_ranks])
-    saved = {r["symbol"] for r in rows if r["kind"] == "flow"}
-    pending = [symbol for symbol in cohort if symbol not in saved]
+    sessions = {d.isoformat(): d for d in dates[-3:]}
+    books = {d: read_day(root, d) for d in sessions.values()}
+    ranks = [r["symbol"] for rows in reversed(books.values()) for r in rows if r["kind"] == "rank"]
+    active = activity(root, day)
+    seat_activity = activity(root, day, symbols=disclosed)
+    public_seats = [*seat_activity, *sorted(disclosed.difference(seat_activity))]
+    cohort = dict.fromkeys([*(code for code in public_seats if code in repeated), *public_seats, *ranks, *active])
+    saved = {d: {r["symbol"] for r in rows if r["kind"] == "flow"} for d, rows in books.items()}
+    recent = saved[day]
+    pending = [symbol for symbol in cohort if any(symbol not in codes for codes in saved.values())]
     if not pending:
         return
-    offset = (cn_now().hour * 60 + cn_now().minute) // 25 % len(pending)
-    pending = pending[offset:] + pending[:offset]
-    sessions = {d.isoformat(): d for d in dates[-3:]}
+    # Prioritize same-day public disclosures and rotate the remaining request budget.
+    priority = [symbol for symbol in pending if symbol in public_seats and symbol not in recent][:limit // 2]
+    remaining = [symbol for symbol in pending if symbol not in priority]
+    if remaining:
+        offset = (cn_now().hour * 60 + cn_now().minute) // 25 % len(remaining)
+        remaining = remaining[offset:] + remaining[:offset]
     batches = defaultdict(list)
-    for symbol in pending[:limit]:
+    for symbol in (priority + remaining)[:limit]:
         try:
             for r in sources.stock_flows(symbol):
                 if r["date"] in sessions:
-                    batches[sessions[r["date"]]].append({**r, "row_id": "flow"})
+                    observed = cn_now().isoformat(timespec="seconds")
+                    batches[sessions[r["date"]]].append({**r, "row_id": "flow", "observed_at": observed})
         except Exception as error:  # noqa: BLE001 — one stock page may be unavailable
             logger.info("公开活跃样本资金分档补充失败 %s (%s)", day, type(error).__name__)
     for d, batch in batches.items():
@@ -123,7 +129,7 @@ def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date
             rows_to_parquet(new, config, root, snapshot_date=d, keep_strategy_cache=True)
 
 
-def collect_scheduled(root, day: date) -> None:
+def collect_scheduled(root, day: date, *, disclosed=frozenset(), repeated=frozenset()) -> None:
     if day != cn_today():
         return
     config = ExtConfigStore(root).get(CAPITAL_ID)
@@ -137,6 +143,6 @@ def collect_scheduled(root, day: date) -> None:
             if recovered:
                 logger.info("复盘资金与大宗补采 %s %s", previous, recovered)
             break
-    _supplement_public_flow(root, day, config, days)
+    _supplement_public_flow(root, day, config, days, disclosed, repeated)
     if result:
         logger.info("复盘资金与大宗 %s %s", day, result)

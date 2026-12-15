@@ -34,10 +34,12 @@ def _bars(root: Path, day: date, columns: list[str]) -> pl.DataFrame:
     return pl.read_parquet(path, columns=columns, glob=False).filter(pl.col("date") == day)
 
 
-def activity(root: Path, day: date) -> list[str]:
+def activity(root: Path, day: date, *, symbols: set[str] | None = None) -> list[str]:
     df = _bars(root, day, ["date", "symbol", "amount"])
     if df.is_empty():
         return []
+    if symbols is not None:
+        df = df.filter(pl.col("symbol").is_in(sorted(symbols)))
     return (df.filter(pl.col("amount") > 0)
             .sort(["amount", "symbol"], descending=[True, False]).head(ACTIVITY_LIMIT)["symbol"].to_list())
 
@@ -90,6 +92,13 @@ def _nickname(name: str, labels: dict) -> str:
     return seat_label(labels.get(name, {"seat": name}))["seat_display"]
 
 
+def seat_market_covered(rows, code):
+    if code.endswith(".SH"):
+        stage = "sh_star" if code.startswith(("688", "689")) else "sh_main"
+        return any(r["kind"] == "coverage" and r.get("source") == stage for r in rows)
+    return any(r["kind"] != "coverage" and r["symbol"].endswith(".SZ") for r in rows)
+
+
 def _follow(dates, lhbs, code):
     day = dates[-1]
     current = [r for r in lhbs.get(day, ()) if r["symbol"] == code and r["kind"] == "seat"]
@@ -100,7 +109,7 @@ def _follow(dates, lhbs, code):
         groups = defaultdict(list)
         for row in records:
             groups[row["seat"]].append(row)
-        eligible = [group[0] for group in groups.values() if len(group) == 1 and group[0]["net"] > 0]
+        eligible = [group[0] for group in groups.values() if len(group) == 1 and (group[0]["net"] or 0) > 0]
         eligible.sort(key=lambda row: (not row.get("alias"), -row["net"], row["seat"]))
         if not eligible:
             continue
@@ -112,7 +121,7 @@ def _follow(dates, lhbs, code):
             periods = sorted({(r["start_date"], r["date"]) for r in matched if r.get("start_date")})
             spans = "、".join(start if start == end else f"{start}至{end}" for start, end in periods)
             return f"{prev} {display}净买{_money(row['net'])}，同席再披露（{spans or '期间缺失'}）"
-        if not lhbs.get(day):
+        if not seat_market_covered(lhbs.get(day, ()), code):
             state = "当日龙虎榜未齐"
         elif any(r["symbol"] == code for r in lhbs[day]):
             state = "当日已上榜，同席未见于已覆盖明细"
@@ -139,7 +148,7 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
         return ""
     books = {d: read_day(root, d) for d in dates[-8:]}
     if not any(books.values()):
-        return ""
+        return f"### 热门股资金与大宗\n{day} 本地暂无资金与大宗快照，1/3/5日待更新。"
     rows = books[day]
     daily = {d: flow_map(items) for d, items in books.items()}
     cutoff = day.isoformat()
@@ -162,6 +171,7 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
     sells = sorted((r for r in ranked if r["net"] < 0), key=lambda r: (r["net"], r["symbol"]))
     recent = max((d for d, items in books.items() if _coverage(items, "rank")), default=None)
     lines = ["### 热门股资金与大宗",
+             f"数据日 {day}。",
              "资金按牛牛股大单＋超大单口径。明细见 TSP「数据 → 扩展数据 → 复盘资金与大宗」。"]
     if _coverage(rows, "rank"):
         coverage = f"TSP 活跃样本{len(set(active) & cur.keys())}/{len(active)}有资金值" if active else "TSP 成交额样本未就绪"
@@ -179,8 +189,11 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
     candidates = [r for r in (*buys[:5], *sells[:5]) if abs(r["net"] / r["amount"]) >= 0.03]
     recent_days = dates[-3:]
     if len(recent_days) == 3 and all(lhbs.get(d) for d in recent_days):
-        disclosed = {row["symbol"] for d in recent_days for row in lhbs[d]}
-        fresh = [r for r in candidates if r["symbol"] not in disclosed]
+        disclosed = {row["symbol"] for d in recent_days for row in lhbs[d] if row["kind"] != "coverage"}
+        fresh = [r for r in candidates if r["symbol"] not in disclosed
+                 and all(seat_market_covered(lhbs[d], r["symbol"]) for d in recent_days)]
+        if any(r["symbol"] not in disclosed and r not in fresh for r in candidates):
+            lines.append("部分热门股的交易所近3日榜单未齐，未判定是否上榜。")
         if fresh:
             industries = _industry_returns(root, day, prev)
             inflows = [row for row in fresh if row["net"] > 0][:3]
@@ -212,10 +225,16 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
             if net is None:
                 net, ratio, _ = flow_window(dates, history, code, n)
                 source = "，证星补录"
-            stats.append(f"{n}日{_money(net)}（{ratio:+.1%}{source}）" if net is not None
-                         else f"{n}日缺数（{found}/{n}）")
+            if net is None:
+                missing = "、".join(d.strftime("%m/%d") for d in dates[-n:] if code not in daily.get(d, {}))
+                detail = f"，缺 {missing}" if missing else "，口径未齐"
+                stats.append(f"{n}日缺数（{found}/{n}）{detail}")
+            else:
+                stats.append(f"{n}日{_money(net)}（{ratio:+.1%}{source}）")
         name = names.get(code) or cur.get(code, {}).get("stock") or code
         text = f"{name} · " + " / ".join(stats)
+        if cur.get(code, {}).get("kind") == "rank":
+            text += "；当日只有榜单净额，缺分档"
         if code in cur and cur[code]["change"] > 0:
             streak = _outflow_streak(dates, daily, code)
             if streak >= 2:

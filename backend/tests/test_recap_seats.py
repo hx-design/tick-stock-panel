@@ -4,7 +4,7 @@ import io
 import json
 import sys
 import zipfile
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,7 +46,7 @@ def _install(root):
     preview = store.inspect(data)
     store.install(data, preview["digest"], preview["revision"])
     start_managed_extensions(app, ExtensionContext(BACKEND_EXTENSION_API_VERSION, root, SimpleNamespace()))
-    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.1.1"}
+    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.2.0"}
     return app.state
 
 
@@ -107,6 +107,10 @@ async def test_managed_collection_retries_gaps_and_preserves_good_partition(tmp_
         return rows[day]
 
     monkeypatch.setattr(module, "_collect_market", collect)
+    monkeypatch.setattr(module.shanghai, "fetch", lambda *_: [])
+    monkeypatch.setattr(module, "_web_rows", lambda *_: [])
+    monkeypatch.setattr(module, "cn_now", lambda: datetime(2026, 12, 11, 20, 25))
+    monkeypatch.setattr(module.capital, "collect_scheduled", lambda *_, **__: None)
     monkeypatch.setattr(module, "cn_today", lambda: DAY3)
     monkeypatch.setattr(module, "_local_trading_days", lambda _: [DAY1, DAY2, DAY3])
 
@@ -127,6 +131,77 @@ async def test_managed_collection_retries_gaps_and_preserves_good_partition(tmp_
     assert recap_seats.partition_path(tmp_path, DAY1).is_file()
     assert recap_seats.partition_path(tmp_path, DAY3).is_file()
     assert path.read_bytes() == saved
+
+
+@pytest.mark.asyncio
+async def test_saved_shenzhen_partition_gets_shanghai_and_web_without_replacing_rows(tmp_path, monkeypatch):
+    state = _install(tmp_path)
+    config = ExtConfigStore(tmp_path).get(recap_seats.CONFIG_ID)
+    plugin = state.extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    module = sys.modules[type(plugin).__module__]
+    monkeypatch.setattr(module, "cn_today", lambda: DAY3)
+    monkeypatch.setattr(module, "_local_trading_days", lambda _: [DAY3])
+    monkeypatch.setattr(module.capital, "collect_scheduled", lambda *_, **__: None)
+    monkeypatch.setattr(module, "_collect_market", lambda *_: [{**_seat(DAY3, 1e4), "source": "深交所"}])
+    monkeypatch.setattr(module, "_web_rows", lambda *_: [])
+    ready = set()
+
+    def fetch(day, board):
+        if board not in ready:
+            raise ValueError("temporary failure")
+        code = "600000.SH" if board == "sh_main" else "688130.SH"
+        return [{**_seat(day, 0), "symbol": code, "net": None, "buy": 12_000., "sell": None,
+                 "source": "上交所", "row_id": board + ":0"}]
+
+    monkeypatch.setattr(module.shanghai, "fetch", fetch)
+
+    async def run():
+        return await fetch_and_ingest(config, tmp_path, DAY3, app_state=state)
+
+    assert (await run()).status == "partial"
+    original = [r for r in module._saved(tmp_path, DAY3) if r["kind"] == "seat"]
+    ready.add("sh_main")
+    assert (await run()).status == "partial"
+    partial = recap_seats.render(DAY3, [DAY3], {DAY3: module._saved(tmp_path, DAY3)}, {"688130.SH"}, {}, "")
+    assert "当日所属交易所披露待齐" in partial and "当日未上榜" not in partial
+    ready.add("sh_star")
+    monkeypatch.setattr(module, "_web_rows", lambda *_: [
+        {"kind": "web", "symbol": STOCK, "scope": "unknown", "source": "牛牛股"},
+    ])
+    assert (await run()).status == "success"
+    path = recap_seats.partition_path(tmp_path, DAY3)
+    complete = path.read_bytes()
+    assert (await run()).status == "skipped"
+    assert path.read_bytes() == complete
+    all_rows = module._saved(tmp_path, DAY3)
+    assert [r for r in all_rows if r["source"] == "深交所"] == original
+    assert len([r for r in all_rows if r["source"] == "上交所"]) == 2
+    text = recap_seats.render(DAY3, [DAY3], {DAY3: all_rows}, {"600000.SH"}, {}, "")
+    assert "买+1.2万 卖未知 净未知" in text
+
+
+def test_shanghai_uses_official_dates_and_local_units(tmp_path):
+    plugin = _install(tmp_path).extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    shanghai = sys.modules[type(plugin).__module__].shanghai
+    d = "20261211"
+    a = {"secType": "A", "secCode": "600000", "secAbbr": "浦发银行", "tradeDate": d,
+         "abnormalStart": d, "abnormalEnd": d, "refType": "11",
+         "branchNameB": "甲,机构专用,机构专用", "branchTxAmtB": "200,400,400",
+         "branchNameS": "甲,机构专用,乙", "branchTxAmtS": "100,300,10"}
+    batch = [a, {**a, "refType": "13"}]
+    official = {"pageHelp": {"data": batch}}
+    rows = shanghai.parse(DAY3, "sh_main", official)
+    assert len(rows) == 5
+    assert next(r for r in rows if r["seat"] == "甲")["net"] == 100
+    assert next(r for r in rows if r["seat"] == "乙")["buy"] is None
+    assert all(r["net"] is None for r in rows if r["seat"] == "机构专用")
+    assert len({r["row_id"] for r in rows}) == len(rows)
+    kcb = {"pageHelp": {"data": [{**a, "secCode": "688130", "unnormalStartDate": "20261209", "unnormalEndDate": d,
+                                "deptNameB": "甲", "deptTxAmtB": "2", "deptNameS": "甲", "deptTxAmtS": "1.1"}]}}
+    star, = shanghai.parse(DAY3, "sh_star", kcb)
+    assert (star["net"], star["scope"], star["start_date"]) == (9000, "multi", "2026-12-09")
+    with pytest.raises(ValueError, match="日期错位"):
+        shanghai.parse(DAY2, "sh_main", official)
 
 
 def test_long_feishu_card_keeps_section_and_fits_serialized_body(monkeypatch):
@@ -166,12 +241,14 @@ def test_capital_uses_weighted_complete_windows_and_reports_nonlisting(tmp_path,
         ],
     }
     monkeypatch.setattr(cap, "read_day", lambda _, day: rows.get(day, []))
-    lhbs = {DAY1: [_seat(DAY1, 2e4)], DAY2: [_seat(DAY2, 1e4)], DAY3: [{**_seat(DAY3, 1e4), "symbol": "600000.SH"}]}
+    lhbs = {DAY1: [_seat(DAY1, 2e4)], DAY2: [_seat(DAY2, 1e4)],
+            DAY3: [{**_seat(DAY3, 1e4), "symbol": "002100.SZ"}]}
     output = cap.render_capital(tmp_path, DAY3, [DAY1, DAY2, DAY3, date(2026, 12, 14)],
                                 lhbs, {STOCK}, {})
     assert "净流入 · 中际旭创+11.48亿" in output and "净流出 · 荣联科技-0.06亿" in output
     assert "近3日未上榜观察 · 中际旭创 前一交易日缺数" in output
     assert "3日-0.36亿（-6.0%）" in output and "5日缺数（3/5）" in output
+    assert "当日只有榜单净额，缺分档" in output
     assert "连续3个交易日净流出" in output
     assert "当日未上榜，同席买卖未知" in output
     assert "深交所协议大宗 · 中际旭创 1笔，成交+2.24亿，机构买+2.24亿、卖+2.24亿" in output
@@ -202,6 +279,38 @@ def test_capital_history_uses_complete_single_source_and_dated_reference(tmp_pat
     assert "证星补录" not in render(days[1])
     rows[days[0]] = []
     assert "5日缺数（3/5）" in render(days[-1])
+
+
+def test_public_flow_retries_recent_holes_without_overwriting(tmp_path, monkeypatch):
+    from app.services.recap_capital import CAPITAL_ID, read_day
+
+    plugin = _install(tmp_path).extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    capital = sys.modules[type(plugin).__module__].capital
+    config = ExtConfigStore(tmp_path).get(CAPITAL_ID)
+    monkeypatch.setattr(capital, "cn_now", lambda: datetime(2026, 12, 11, 18))
+    monkeypatch.setattr(capital, "activity", lambda *_, **__: [])
+    tracked = "002242.SZ"
+
+    def flow(day, net):
+        return {"kind": "flow", "symbol": tracked, "stock": "九阳股份", "date": day.isoformat(),
+                "row_id": "flow", "net": net, "amount": 1e8, "source": "牛牛股"}
+
+    capital.rows_to_parquet([flow(DAY3, 42)], config, tmp_path, snapshot_date=DAY3)
+    calls = []
+
+    def fetch(symbol):
+        calls.append(symbol)
+        if len(calls) == 1:
+            raise ValueError("source missing")
+        return [flow(DAY2, 10), flow(DAY3, 5), flow(date(2026, 12, 14), -1)]
+
+    monkeypatch.setattr(capital.sources, "stock_flows", fetch)
+    for _ in range(2):
+        capital._supplement_public_flow(tmp_path, DAY3, config, [DAY1, DAY2, DAY3], {tracked}, {tracked})
+    assert calls == [tracked, tracked]
+    assert read_day(tmp_path, DAY2)[0]["net"] == 10
+    assert read_day(tmp_path, DAY3)[0]["net"] == 42
+    assert not read_day(tmp_path, date(2026, 12, 14))
 
 
 def test_capital_retains_complete_sources_and_retries_incomplete_source(tmp_path, monkeypatch):
