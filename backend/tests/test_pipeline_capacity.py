@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
+import polars as pl
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -313,6 +316,102 @@ def test_background_pipeline_entries_share_capacity(capacity, monkeypatch, tmp_p
             assert future.result(timeout=1)
     assert called.is_set()
     assert limiter.in_use == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minute_outcome", ["success", "failure", "cancel"])
+async def test_scheduled_minute_allows_review_and_refresh(capacity, monkeypatch, minute_outcome):
+    from app.api import pipeline
+    from app.jobs import daily_pipeline
+    from app.services import lab_schedule
+    from app.services.depth_service import DepthService
+    from app.services.quote_service import QuoteService
+
+    store, limiter = capacity
+    monkeypatch.setattr(pipeline, "job_store", store)
+    day = date(2026, 12, 15)
+    minute_started, finish_minute = threading.Event(), threading.Event()
+    result = pl.DataFrame({"symbol": ["000001.SZ"], "signal_limit_up": [True]})
+    repo = object.__new__(KlineRepository)
+    repo._enriched_cache = None
+    repo._enriched_warming = False
+    repo._enriched_cache_date = None
+
+    def refresh_enriched():
+        assert limiter.in_use == 2
+        repo._enriched_cache = result
+        repo._enriched_cache_date = day
+
+    monkeypatch.setattr(repo, "_refresh_enriched_impl", refresh_enriched)
+    monkeypatch.setattr(repo, "refresh_cache", lambda: None)
+    quote = object.__new__(QuoteService)
+    quote._repo = repo
+    depth = DepthService()
+    depth.set_repo(repo)
+    monkeypatch.setattr(depth, "_call_depth_batch", lambda _: {"000001.SZ": {"ask_volumes": [0]}})
+    state = SimpleNamespace(quote_service=quote)
+    monkeypatch.setattr(daily_pipeline, "_app_state_ref", state)
+    monkeypatch.setattr(daily_pipeline, "_review_inputs", None)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: day)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 15, 15, 40))
+    monkeypatch.setattr(preferences, "get_review_schedule", lambda: {"enabled": True, "hour": 15, "minute": 40})
+    monkeypatch.setattr(lab_schedule, "run_scheduled_lab", lambda _: None)
+    after_minute = []
+
+    def run_pipeline(repo_arg, _capset, *, on_progress, minute_io_scope=nullcontext):
+        assert repo_arg is repo
+        assert quote.is_paused() and limiter.in_use == 2
+        inputs = daily_pipeline._review_inputs
+        inputs.loop.call_soon_threadsafe(inputs.publish, day)
+        on_progress("sync_minute", 90, "running")
+        with minute_io_scope():
+            minute_started.set()
+            assert finish_minute.wait(5)
+            if minute_outcome == "failure":
+                raise RuntimeError("simulated provider failure")
+            on_progress("sync_minute", 93, "done")
+        assert quote.is_paused() and limiter.in_use == 2
+        after_minute.append(True)
+        return {}
+
+    async def generate(repo_arg, as_of):
+        assert repo_arg is repo and as_of == day
+        snapshot, snapshot_day = await asyncio.to_thread(quote.get_enriched_today)
+        assert snapshot.equals(result) and snapshot_day == day
+        reviewed.append(as_of)
+
+    reviewed = []
+    monkeypatch.setattr(daily_pipeline, "run_now", run_pipeline)
+    monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
+    scheduler = daily_pipeline.start_scheduler(repo, object())
+    scheduler.pause()
+    worker = asyncio.create_task(asyncio.to_thread(scheduler.get_job("daily_pipeline").func))
+    try:
+        assert await asyncio.to_thread(minute_started.wait, 2)
+        jid = store.active_id()
+        assert jid is not None and not quote.is_paused() and limiter.in_use == 0
+        assert await pipeline.trigger_pipeline_job(repo, object()) == {"job_id": jid, "reused": True}
+        review_job = scheduler.get_job(daily_pipeline.REVIEW_JOB_ID)
+        await asyncio.wait_for(asyncio.gather(
+            review_job.func(*review_job.args),
+            asyncio.to_thread(depth._fetch_and_seal),
+        ), timeout=2)
+        assert reviewed == [day] and depth.is_sealed_ready(day)
+        assert not worker.done()
+        if minute_outcome == "cancel":
+            store.terminate(jid, "simulated timeout")
+            assert not pipeline_jobs.try_acquire_run_slot("duplicate")
+    finally:
+        finish_minute.set()
+        await asyncio.wait_for(worker, timeout=3)
+        scheduler.shutdown()
+
+    succeeded = minute_outcome == "success"
+    assert bool(after_minute) == succeeded
+    assert store.get(jid)["status"] == ("succeeded" if succeeded else "failed")
+    assert limiter.in_use == 0 and not quote.is_paused()
+    assert pipeline_jobs.try_acquire_run_slot("subsequent-job")
+    pipeline_jobs.release_run_slot("subsequent-job")
 
 
 def test_rebuild_enriched_refreshes_repo_memory_cache(capacity, monkeypatch, tmp_path):

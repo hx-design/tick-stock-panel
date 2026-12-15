@@ -17,6 +17,26 @@ from unittest.mock import patch
 from app.market_time import CN_TZ
 from app.services import depth_service
 from app.services.depth_service import DepthService
+from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
+
+
+def test_poll_loop_retries_when_sleep_interval_hits_capacity_timeout(monkeypatch):
+    service = DepthService()
+    service._running = True
+    monkeypatch.setattr(service, "_is_continuous_trading", lambda: False)
+    calls = []
+
+    def interval():
+        calls.append(1)
+        if len(calls) == 1:
+            raise HeavyJobLimitTimeoutError("exclusive capacity busy")
+        service._running = False
+        return 30
+
+    monkeypatch.setattr(service, "_current_sleep_interval", interval)
+    monkeypatch.setattr(depth_service.time, "sleep", lambda _: None)
+    service._poll_loop()
+    assert len(calls) == 2
 
 
 def _cn_now_at(hour: int, minute: int, weekday: int = 0):

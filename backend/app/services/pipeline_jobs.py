@@ -20,6 +20,7 @@ import os
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -487,7 +488,7 @@ class JobStore:
             self.terminate(jid, f"超时自动取消: 总运行 {int(total_s)}s 超过硬上限,已请求终止")
 
     def terminate(self, job_id: str, message: str) -> None:
-        """标记失败 + 请求协作式终止 + 强制释放执行槽(带所有权)。
+        """标记失败并请求协作式终止，按任务的互斥约定释放执行槽。
 
         reap_stale(判定卡死)与手动取消端点共用。
         """
@@ -495,10 +496,9 @@ class JobStore:
         # 依赖 flag(而非记录)感知取消。
         request_cancel(job_id)
         self.fail(job_id, message)
-        # 强制释放重任务槽(按所有权): 卡死线程可能永远回不来释放。
-        # job 已标记 failed 且已请求终止; 僵尸线程即使后续短暂写盘,
-        # 也会在下一个分块回调处自行退出, 下次拉取会覆盖, 安全。
-        release_run_slot(job_id)
+        # 独占计算额度全程覆盖的任务仍依赖原有的强制释放恢复机制。
+        # 分钟 I/O 已让出计算额度时，写任务的所有权保留到线程真正退出。
+        release_run_slot(job_id, cancelled=True)
 
     def clear(self) -> None:
         """清空所有任务（内存 + 磁盘文件 + 取消标志）。"""
@@ -548,12 +548,14 @@ _Result = TypeVar("_Result")
 
 
 def run_with_capacity(job_id: str, fn: Callable[[], _Result]) -> _Result:
-    """Wait in the worker, keeping the reservation until its real execution ends.
+    """Wait in the worker, keeping capacity until the work ends."""
+    with tracked_job_capacity(job_id):
+        return fn()
 
-    排队等待有上界(取 job 自身 timeout_s): 重任务槽被长回测或未正常退出的
-    残留线程长期占住时, 有限等待后以可读错误失败, 而不是无限空转
-    (「分钟K同步卡死空转」的排队侧修复; 持有侧由 kline_sync 的 SDK deadline 兜底)。
-    """
+
+@contextmanager
+def tracked_job_capacity(job_id: str):
+    """Reserve compute capacity for a tracked job, with an explicit gap for minute I/O."""
     from app.services.heavy_job_limiter import (
         HeavyJobCancelledError,
         HeavyJobLimitTimeoutError,
@@ -569,22 +571,32 @@ def run_with_capacity(job_id: str, fn: Callable[[], _Result]) -> _Result:
         configured = job.get("timeout_s")
         if isinstance(configured, (int, float)) and configured > 0:
             wait_s = configured
-    try:
-        with shared_heavy_job_limiter.slot("exclusive", timeout=wait_s, cancel_event=cancel_event):
+    with ExitStack() as reservation:
+        def acquire() -> None:
+            reservation.enter_context(
+                shared_heavy_job_limiter.slot("exclusive", timeout=wait_s, cancel_event=cancel_event)
+            )
             if is_cancelled(job_id):
                 raise JobCancelledError(job_id)
+
+        @contextmanager
+        def during_minute_io():
+            reservation.close()
+            yield
+            acquire()
+
+        try:
+            acquire()
             job_store.start(job_id)
-            return fn()
-    except HeavyJobCancelledError as exc:
-        raise JobCancelledError(job_id) from exc
-    except HeavyJobLimitTimeoutError:
-        # 排队超时: fn 尚未执行, 无数据写入; 直接标记失败并按「已终止」上报,
-        # API 层的 except JobCancelledError 分支无需(也无法)再改写状态。
-        job_store.fail(
-            job_id,
-            f"排队等待重任务执行槽超时({int(wait_s)}s): 槽位可能被长回测或未正常退出的"
-            "残留任务占用, 请稍后重试; 若持续出现请重启后端")
-        raise JobCancelledError(job_id)
+            yield during_minute_io
+        except HeavyJobCancelledError as exc:
+            raise JobCancelledError(job_id) from exc
+        except HeavyJobLimitTimeoutError:
+            job_store.fail(
+                job_id,
+                f"排队等待重任务执行槽超时({int(wait_s)}s): 槽位可能被长回测或未正常退出的"
+                "残留任务占用, 请稍后重试; 若持续出现请重启后端")
+            raise JobCancelledError(job_id) from None
 
 
 # ================================================================
@@ -606,33 +618,39 @@ def run_with_capacity(job_id: str, fn: Callable[[], _Result]) -> _Result:
 # 需重启进程才能再次跑重任务(优先保证数据不损坏)。
 _run_slot_lock = threading.Lock()
 _run_slot_owner: str | None = None
+_run_slot_retain_on_cancel = False
 
 
-def try_acquire_run_slot(owner: str = "") -> bool:
+def try_acquire_run_slot(owner: str = "", *, retain_on_cancel: bool = False) -> bool:
     """尝试占用重任务执行槽(非阻塞)。成功返回 True 并记录持有者。
 
     owner: 持有者标识(调用方传 job_id), 供 release_run_slot 校验所有权。
     """
-    global _run_slot_owner
+    global _run_slot_owner, _run_slot_retain_on_cancel
     with _run_slot_lock:
         if _run_slot_owner is not None:
             return False
         _run_slot_owner = owner
+        _run_slot_retain_on_cancel = retain_on_cancel
         return True
 
 
-def release_run_slot(owner: str | None = None) -> None:
+def release_run_slot(owner: str | None = None, *, cancelled: bool = False) -> None:
     """释放重任务执行槽。
 
     owner=None 时无条件释放(兼容旧调用/测试);
     owner 非 None 时仅当它是当前持有者才释放 —— 僵尸线程 finally 里的
     误释放(持有者已换成新 job 或槽已被 reap 释放)会被忽略, 幂等不抛。
     """
-    global _run_slot_owner
+    global _run_slot_owner, _run_slot_retain_on_cancel
     with _run_slot_lock:
         if owner is not None and _run_slot_owner is not None and _run_slot_owner != owner:
             return
+        if cancelled and _run_slot_retain_on_cancel:
+            # 分钟 I/O 已释放计算额度，保留写任务互斥直到 worker 真正退出。
+            return
         _run_slot_owner = None
+        _run_slot_retain_on_cancel = False
 
 
 def _parse_utc(ts: str) -> datetime:

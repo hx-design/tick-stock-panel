@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import date, time
 from pathlib import Path
 
@@ -204,6 +205,8 @@ def run_now(
     on_progress: ProgressCb | None = None,
     override_start_date: date | None = None,
     override_symbols: list[str] | None = None,
+    *,
+    minute_io_scope: Callable[[], AbstractContextManager] = nullcontext,
 ) -> dict:
     """立即执行一次盘后管道,支持进度回调。
 
@@ -715,15 +718,16 @@ def run_now(
         minute_start = today - _td(days=minute_days)
         emit("sync_minute", 90, f"获取分钟K [{minute_start} ~ {today}]…")
         logger.info("sync_minute: [%s ~ %s] start", minute_start, today)
-        minute_symbols = _resolve_minute_symbols(capset, repo)
         def _minute_chunk_progress(cur: int, tot: int, seg_label: str = "") -> None:
             emit("sync_minute", 90 + int(3 * cur / tot),
                  f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
-        written_minute = kline_sync.sync_and_persist_minute(
-            minute_symbols, repo, capset, days=minute_days,
-            on_chunk_done=_minute_chunk_progress,
-        )
+        with minute_io_scope():
+            minute_symbols = _resolve_minute_symbols(capset, repo)
+            written_minute = kline_sync.sync_and_persist_minute(
+                minute_symbols, repo, capset, days=minute_days,
+                on_chunk_done=_minute_chunk_progress, on_updated=_invalidate,
+            )
         minute_dir = repo.store.data_dir / "kline_minute"
         minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
         emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
@@ -1073,7 +1077,7 @@ def _run_tracked(fn, job_label: str) -> bool:
         JobCancelledError,
         job_store,
         release_run_slot,
-        run_with_capacity,
+        tracked_job_capacity,
         try_acquire_run_slot,
     )
 
@@ -1081,7 +1085,8 @@ def _run_tracked(fn, job_label: str) -> bool:
     if not is_new:
         logger.info("scheduled %s 跳过: 已有活跃任务在运行 (job_id=%s)", job_label, job_id)
         return False
-    if not try_acquire_run_slot(job_id):
+    split_minute_io = job_label == "daily_pipeline"
+    if not try_acquire_run_slot(job_id, retain_on_cancel=split_minute_io):
         logger.warning("scheduled %s 跳过: 重任务执行槽被占用(疑似上次任务卡死)", job_label)
         job_store.fail(job_id, f"scheduled {job_label} skipped: 已有数据任务在运行")
         return False
@@ -1092,7 +1097,9 @@ def _run_tracked(fn, job_label: str) -> bool:
 
     succeeded = False
     try:
-        result = run_with_capacity(job_id, lambda: fn(on_progress=progress))
+        with tracked_job_capacity(job_id) as minute_io_scope:
+            progress_options = {"minute_io_scope": minute_io_scope} if split_minute_io else {}
+            result = fn(on_progress=progress, **progress_options)
         job_store.succeed(job_id, result)
         succeeded = True
         logger.info("scheduled %s completed: job_id=%s", job_label, job_id)
@@ -1483,7 +1490,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     )
 
     # 盘后: 日 K + enriched（时间由偏好决定）
-    def _pipeline_then_refresh(on_progress=None):
+    def _pipeline_then_refresh(on_progress=None, minute_io_scope=nullcontext):
         # 与手动触发 (/api/pipeline/run) 对齐: 管道落盘后重建 Polars 内存缓存,
         # 否则 live_agg 的昨日连板数等基准列会停留在旧交易日, 次日开盘连板梯队
         # 整体少算一档 (仅手动触发或重启才会刷缓存, cron 调度路径此前漏了这步)。
@@ -1491,14 +1498,22 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         # 旧 capset —— 否则 Key 中途过期/续费后, 调度管道仍按旧档位打端点。
         app_state = _get_app_state()
         capset_live = getattr(app_state, "capabilities", None) or capset
-        # 管道运行期间暂停实时行情取数, 防止覆写同一批 parquet 竞态
+        # 日线/enriched 阶段暂停行情写入；分钟帧由分钟仓库写锁串行合并。
         qs = getattr(app_state, "quote_service", None)
         try:
-            if qs:
-                with qs.paused():
-                    result = run_now(repo, capset_live, on_progress=on_progress)
-            else:
-                result = run_now(repo, capset_live, on_progress=on_progress)
+            with ExitStack() as quote_pause:
+                if qs:
+                    quote_pause.enter_context(qs.paused())
+
+                @contextmanager
+                def minute_scope():
+                    with minute_io_scope():
+                        quote_pause.close()
+                        yield
+                    if qs:
+                        quote_pause.enter_context(qs.paused())
+
+                result = run_now(repo, capset_live, on_progress=on_progress, minute_io_scope=minute_scope)
         finally:
             # 即便有阶段软失败(run_now 末尾抛 PipelineStageError), 已落盘的日K/enriched
             # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分

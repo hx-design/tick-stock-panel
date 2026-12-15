@@ -517,11 +517,12 @@ class DepthService:
                     self._poll_once()
                 else:
                     logger.debug("depth sealed: 非连续竞价时段, 跳过(避免集合竞价盘口覆盖 11:30 定格值)")
+                interval = self._current_sleep_interval()
             except Exception as e:  # noqa: BLE001
                 logger.warning("depth sealed 轮询异常: %s", e)
+                interval = 30.0
 
             # 等待下一轮(用 _running 检查保证能及时退出)
-            interval = self._current_sleep_interval()
             waited = 0.0
             while self._running and waited < interval:
                 time.sleep(0.5)
