@@ -86,7 +86,11 @@ def _truncate_to_bytes(text: str, max_bytes: int, suffix: str = "…") -> str:
     return cut.decode("utf-8", errors="ignore") + suffix
 
 
-_FEISHU_MAX_ATTEMPTS = 3
+# 瞬时失败 (网络/超时/5xx) 的退避间隔: 初次失败后 1s → 5s → 30s 重试。
+# 2026-12-16 15:41 生产实测: Docker 内嵌 DNS 瞬时解析失败可持续数秒, 旧的 1s/2s
+# 窗口全部砸在同一故障窗内, 三连败后告警永久丢失。30s 级退避覆盖典型 DNS 抖动。
+_FEISHU_BACKOFF_S = (1.0, 5.0, 30.0)
+_FEISHU_MAX_ATTEMPTS = 1 + len(_FEISHU_BACKOFF_S)
 
 
 def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int = _FEISHU_MAX_ATTEMPTS) -> bool:
@@ -99,11 +103,12 @@ def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int
     收不到推送。永久失败 (4xx / 业务 code≠0, 如签名错、URL 失效) 不重试。最终失败
     记 WARNING (而非之前的 debug), 保证「推送丢了」在日志里可见。
 
-    max_attempts: 尝试次数, 默认 3 (生产推送语义)。诊断用途(如手动测试配置)可传 1,
-    避免失败时等满退避重试。
+    max_attempts: 总尝试次数, 默认 4 (初次 + 1s/5s/30s 三次退避重试)。
+    诊断用途(如手动测试配置)可传 1, 避免失败时等满退避重试。
     """
     import httpx
 
+    host = urlparse(webhook_url).netloc or webhook_url
     last_err = ""
     for attempt in range(1, max_attempts + 1):
         try:
@@ -124,21 +129,29 @@ def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int
                     if code == 0:
                         return True
                     # 业务失败(签名错/格式错等): 重试无益, 直接失败
-                    logger.warning("飞书推送业务失败(不重试): %s", data)
+                    logger.warning("飞书推送业务失败(%s, 不重试): %s", host, data)
                     return False
                 return True  # 200 且 JSON 非 dict, 视为成功
             # 4xx 客户端错误(URL 失效等): 不重试; 5xx: 落入重试
             last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
             if resp.status_code < 500:
-                logger.warning("飞书推送失败(不重试, 客户端错误): %s", last_err)
+                logger.warning("飞书推送失败(%s, 不重试, 客户端错误): %s", host, last_err)
                 return False
-        except Exception as e:  # noqa: BLE001 — 网络/超时, 可重试
-            last_err = str(e)
+        except Exception as e:  # noqa: BLE001 — 网络/超时/DNS, 可重试
+            last_err = f"{type(e).__name__}: {e}"
 
         if attempt < max_attempts:
-            time.sleep(min(2 ** (attempt - 1), 3))  # 退避: 1s, 2s
+            delay = _FEISHU_BACKOFF_S[min(attempt - 1, len(_FEISHU_BACKOFF_S) - 1)]
+            logger.info(
+                "飞书推送第 %d/%d 次失败(%s): %s — %.0fs 后重试",
+                attempt, max_attempts, host, last_err, delay,
+            )
+            time.sleep(delay)
 
-    logger.warning("飞书 Webhook 推送最终失败(已重试 %d 次): %s", max_attempts, last_err)
+    logger.warning(
+        "飞书 Webhook 推送最终失败(主机 %s, 共尝试 %d 次): %s",
+        host, max_attempts, last_err,
+    )
     return False
 
 
@@ -226,9 +239,9 @@ def send_feishu_card(
         else:
             hi = limit - 1
     body["content"] = body_md[:lo] + ("\n…详见 TSP 复盘归档。" if lo < len(body_md) else "")
-    if tail_md:
-        # A webhook timeout can arrive after delivery. The archived report is already available.
-        return _post_feishu(webhook_url, payload, secret, max_attempts=1)
+    # 2026-12-16 15:41 复盘卡投递失败根因: tail_md 分支曾固定 max_attempts=1,
+    # DNS 瞬时解析失败零重试直接丢卡。复盘卡与普通告警同走全量退避重试;
+    # 超时后重复投递的代价 (群内可能双卡) 远小于整卡丢失。
     return _post_feishu(webhook_url, payload, secret)
 
 

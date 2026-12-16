@@ -215,7 +215,9 @@ def test_long_feishu_card_keeps_section_and_fits_serialized_body(monkeypatch):
     )
     assert ok and len(payloads) == 1
     payload, kwargs = payloads[0]
-    assert kwargs == {"max_attempts": 1}
+    # 2026-12-16 15:41 复盘卡 DNS 瞬时失败丢卡后, tail_md 分支改走全量退避重试
+    # (不再固定 max_attempts=1); 卡片尺寸二分与末节保留行为不变
+    assert kwargs == {}
     assert payload["msg_type"] == "interactive"
     assert payload["card"]["elements"][-1]["text"]["content"] == section
     assert len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) < 20000

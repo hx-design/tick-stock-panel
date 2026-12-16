@@ -1495,6 +1495,19 @@ class QuoteService:
             # 通用监控规则评估 (统一引擎: signal/price/market/strategy)
             if self._app_state:
                 engine = getattr(self._app_state, "monitor_engine", None)
+                # 持仓偏离规则托管: live 账本快照/规则目录变化时增删 pda_* 规则。
+                # 放在 rule_count 门控之外 —— 规则表被清空时持仓提醒也要能自愈重建。
+                # (双指纹门控, 无变化近零成本; 失败静默保现状)
+                if engine is not None:
+                    try:
+                        from app.services import position_dev_alert
+
+                        position_dev_alert.sync_position_dev_rules(
+                            self._app_state, self._app_state.repo.store.data_dir, engine,
+                            name_map_fn=lambda: _monitor_name_map(self._app_state.repo),
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug("持仓偏离规则同步失败 (不影响监控): %s", e)
                 if engine and engine.rule_count > 0:
                     # 预构建 symbol → name 映射 (enriched 已 drop name 列, 引擎触发时回填用)。
                     # 股票 + ETF + 指数三表合并走 _monitor_name_map -> repo.get_name_map()
@@ -1512,6 +1525,11 @@ class QuoteService:
                             eval_df = self._inject_sealed_vol(enriched_today, enriched_date)
                         if engine.has_rule_type("volume_delta"):
                             eval_df = self._inject_volume_delta(eval_df)
+                        # 价均偏离运行时列: 有规则引用才注入 (无规则时零成本跳过)。
+                        # getattr 防御: 测试/嵌入式场景的鸭子类型引擎可能未带该方法
+                        uses_vwap_dev = getattr(engine, "uses_vwap_dev", None)
+                        if callable(uses_vwap_dev) and uses_vwap_dev("stock"):
+                            eval_df = self._inject_vwap_dev(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
                         # 集合竞价窗口内只跑策略类规则: 竞价策略读 9:25 定型盘,
                         # 而价格/信号类规则若在此刻评估会用竞价指示价触发误报。
@@ -1914,6 +1932,41 @@ class QuoteService:
             return df.join(delta_df, on="symbol", how="left")
         except Exception as e:  # noqa: BLE001
             logger.debug("快照差值注入失败 (volume_delta 规则将不触发): %s", e)
+            return enriched_today
+
+    @staticmethod
+    def _inject_vwap_dev(enriched_today: pl.DataFrame) -> pl.DataFrame:
+        """价均偏离运行时列: vwap_dev = 现价 / 当日累计VWAP - 1 (小数, 如 0.035=+3.5%)。
+
+        VWAP 用实时快照的当日累计口径: 成交额 / (成交量×100) (量单位为手)。
+        仅监控评估期注入的临时列 (enriched 持久层不产出, 历史日线无此列);
+        量/额缺失或为零 (停牌、无成交) 时为 null, 任何条件对 null 判 false,
+        绝不把数据不足伪装成 0。快照现价为当日不复权价, 与当日量额同口径。
+        """
+        try:
+            if "volume" not in enriched_today.columns or "amount" not in enriched_today.columns:
+                return enriched_today
+            dev_expr = (
+                pl.when(
+                    (pl.col("volume") > 0)
+                    & (pl.col("amount") > 0)
+                    & pl.col("close").is_not_null()
+                    & (pl.col("close") > 0)
+                ).then(
+                    pl.col("close") / (pl.col("amount") / (pl.col("volume") * 100.0)) - 1.0
+                )
+                .otherwise(None)
+                .cast(pl.Float64)
+                .alias("vwap_dev")
+            )
+            df = (
+                enriched_today.drop("vwap_dev")
+                if "vwap_dev" in enriched_today.columns
+                else enriched_today
+            )
+            return df.with_columns(dev_expr)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("价均偏离列注入失败 (引用该字段的规则本轮不触发): %s", e)
             return enriched_today
 
     def _inject_sealed_vol(self, enriched_today: pl.DataFrame, enriched_date) -> pl.DataFrame:
