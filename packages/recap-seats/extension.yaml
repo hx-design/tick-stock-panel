@@ -2,7 +2,7 @@ format: tick-extension-package
 format_version: 1
 id: tsp.recap-seats
 display_name: 复盘游资席位追踪
-version: 1.2.0
+version: 1.2.1
 extension_api_version: 1
 description: 通过扩展数据采集龙虎榜、公开资金截面和沪深大宗，供每日复盘读取。
 backend: backend.extension

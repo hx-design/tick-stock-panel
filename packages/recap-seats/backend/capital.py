@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from datetime import date, time
+from pathlib import Path
 
 from app.market_time import cn_now, cn_today
 from app.services.dragon_tiger import _local_trading_days
@@ -91,6 +93,26 @@ def sync_day(root, day: date, config: ExtConfig) -> dict:
     return report
 
 
+def _live_positions(root) -> frozenset[str]:
+    """TSP live 账本持仓票（snapshot.json positions）。
+
+    读取失败或快照缺失按无持仓处理，不阻塞采集；持仓票不在公开活跃榜时
+    也必须有当日 flow 行，复盘持仓分档才不缺数。
+    """
+    from app.strategy import live_ledger
+
+    path = Path(root) / "paper" / "accounts" / live_ledger.LIVE_ACCOUNT_ID / "snapshot.json"
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    positions = snapshot.get("positions") or {}
+    return frozenset(
+        symbol for symbol, position in positions.items()
+        if isinstance(position, dict) and float(position.get("qty") or 0) > 0
+    )
+
+
 def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date],
                             disclosed, repeated, *, limit: int = 8) -> None:
     if cn_now().time() < time(15, 30):
@@ -101,14 +123,18 @@ def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date
     active = activity(root, day)
     seat_activity = activity(root, day, symbols=disclosed)
     public_seats = [*seat_activity, *sorted(disclosed.difference(seat_activity))]
-    cohort = dict.fromkeys([*(code for code in public_seats if code in repeated), *public_seats, *ranks, *active])
+    held = _live_positions(root)
+    cohort = dict.fromkeys([*(code for code in public_seats if code in repeated), *public_seats,
+                            *sorted(held), *ranks, *active])
     saved = {d: {r["symbol"] for r in rows if r["kind"] == "flow"} for d, rows in books.items()}
     recent = saved[day]
     pending = [symbol for symbol in cohort if any(symbol not in codes for codes in saved.values())]
     if not pending:
         return
-    # Prioritize same-day public disclosures and rotate the remaining request budget.
-    priority = [symbol for symbol in pending if symbol in public_seats and symbol not in recent][:limit // 2]
+    # 持仓票排进请求预算最前，不与公开样本轮换竞争；其余优先当日公开披露。
+    priority = [symbol for symbol in pending if symbol in held]
+    priority += [symbol for symbol in pending
+                 if symbol in public_seats and symbol not in recent and symbol not in held][:limit // 2]
     remaining = [symbol for symbol in pending if symbol not in priority]
     if remaining:
         offset = (cn_now().hour * 60 + cn_now().minute) // 25 % len(remaining)
@@ -119,7 +145,7 @@ def _supplement_public_flow(root, day: date, config: ExtConfig, dates: list[date
             for r in sources.stock_flows(symbol):
                 if r["date"] in sessions:
                     observed = cn_now().isoformat(timespec="seconds")
-                    batches[sessions[r["date"]]].append({**r, "row_id": "flow", "observed_at": observed})
+                    batches[sessions[r["date"]]].append({**r, "row_id": f"flow:{symbol}", "observed_at": observed})
         except Exception as error:  # noqa: BLE001 — one stock page may be unavailable
             logger.info("公开活跃样本资金分档补充失败 %s (%s)", day, type(error).__name__)
     for d, batch in batches.items():
