@@ -46,7 +46,7 @@ def _install(root):
     preview = store.inspect(data)
     store.install(data, preview["digest"], preview["revision"])
     start_managed_extensions(app, ExtensionContext(BACKEND_EXTENSION_API_VERSION, root, SimpleNamespace()))
-    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.2.0"}
+    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.2.1"}
     return app.state
 
 
@@ -313,6 +313,87 @@ def test_public_flow_retries_recent_holes_without_overwriting(tmp_path, monkeypa
     assert read_day(tmp_path, DAY2)[0]["net"] == 10
     assert read_day(tmp_path, DAY3)[0]["net"] == 42
     assert not read_day(tmp_path, date(2026, 12, 14))
+
+
+def _flow_capital_plugin(tmp_path, monkeypatch):
+    from app.services.recap_capital import CAPITAL_ID
+
+    plugin = _install(tmp_path).extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    capital = sys.modules[type(plugin).__module__].capital
+    config = ExtConfigStore(tmp_path).get(CAPITAL_ID)
+    monkeypatch.setattr(capital, "cn_now", lambda: datetime(2026, 12, 11, 18))
+    monkeypatch.setattr(capital, "activity", lambda *_, **__: [])
+    return capital, config
+
+
+def test_public_flow_prioritizes_live_positions_and_keeps_missing_honest(tmp_path, monkeypatch):
+    """回归 12-21 验收①: 持仓票不在公开活跃榜也要拉个股页; 牛牛股无数据时如实缺数不虚构。"""
+    from app.services.recap_capital import read_day
+
+    capital, config = _flow_capital_plugin(tmp_path, monkeypatch)
+    held, disclosed = "600206.SH", "002086.SZ"
+    live_dir = tmp_path / "paper" / "accounts" / "live"
+    live_dir.mkdir(parents=True)
+    (live_dir / "snapshot.json").write_text(json.dumps({
+        "positions": {held: {"qty": 100}, "000001.SZ": {"qty": 0}},
+    }), encoding="utf-8")
+    calls = []
+
+    def fetch(symbol):
+        calls.append(symbol)
+        if symbol != held:
+            raise ValueError("个股页无数据")
+        return [{"kind": "flow", "symbol": held, "stock": "有研新材", "date": DAY3.isoformat(),
+                 "net": 5e7, "amount": 1e8, "source": "牛牛股"}]
+
+    monkeypatch.setattr(capital.sources, "stock_flows", fetch)
+    # disclosed 票连续上榜进优先位; 持仓票必须排在其前, 不与轮换预算竞争
+    capital._supplement_public_flow(tmp_path, DAY3, config, [DAY1, DAY2, DAY3],
+                                    {disclosed}, {disclosed})
+    assert calls[0] == held and calls == [held, disclosed]
+    flow_rows = [r for r in read_day(tmp_path, DAY3) if r["kind"] == "flow"]
+    assert [r["symbol"] for r in flow_rows] == [held]
+    assert flow_rows[0]["row_id"] == f"flow:{held}"
+    # 无数据的公开样本不写行; 下一轮仍会重试 (pending 未消除)
+    capital._supplement_public_flow(tmp_path, DAY3, config, [DAY1, DAY2, DAY3],
+                                    {disclosed}, {disclosed})
+    assert calls[-1] == disclosed and len(calls) == 4
+    assert not [r for r in read_day(tmp_path, DAY3) if r["kind"] == "flow" and r["symbol"] == disclosed]
+
+
+def test_flow_row_ids_carry_stock_key_and_coexist_with_legacy_rows(tmp_path, monkeypatch):
+    """回归 12-21 验收②: flow 行 row_id 拼股票键; 历史分区 row_id="flow" 行不回填不误删。"""
+    from app.services.recap_capital import read_day
+
+    capital, config = _flow_capital_plugin(tmp_path, monkeypatch)
+    legacy, held = "002242.SZ", "600206.SH"
+    # 模拟历史风格分区: 同日 7 行 flow 共用字面量 row_id="flow"
+    capital.rows_to_parquet([
+        {"kind": "flow", "symbol": legacy, "stock": "九阳股份", "date": DAY3.isoformat(),
+         "row_id": "flow", "net": 42, "amount": 1e8, "source": "牛牛股"},
+    ], config, tmp_path, snapshot_date=DAY3)
+    live_dir = tmp_path / "paper" / "accounts" / "live"
+    live_dir.mkdir(parents=True)
+    (live_dir / "snapshot.json").write_text(json.dumps({"positions": {held: {"qty": 100}}}),
+                                            encoding="utf-8")
+
+    def fetch(symbol):
+        if symbol == held:
+            return [{"kind": "flow", "symbol": held, "stock": "有研新材", "date": DAY3.isoformat(),
+                     "net": 5e7, "amount": 1e8, "source": "牛牛股"}]
+        return [{"kind": "flow", "symbol": legacy, "stock": "九阳股份", "date": day.isoformat(),
+                 "net": 1, "amount": 1e8, "source": "牛牛股"} for day in (DAY2, DAY3)]
+
+    monkeypatch.setattr(capital.sources, "stock_flows", fetch)
+    capital._supplement_public_flow(tmp_path, DAY3, config, [DAY1, DAY2, DAY3],
+                                    {legacy}, {legacy})
+    # 当日分区: legacy 旧行原样保留 (symbol 守卫不重写), held 新行带股票键; 两行 row_id 不冲突
+    day3 = [r for r in read_day(tmp_path, DAY3) if r["kind"] == "flow"]
+    assert {r["symbol"] for r in day3} == {legacy, held} and len(day3) == 2
+    assert {r["row_id"] for r in day3} == {"flow", f"flow:{held}"}
+    # 历史分区补写的行同样带股票键
+    day2 = [r for r in read_day(tmp_path, DAY2) if r["kind"] == "flow"]
+    assert [r["row_id"] for r in day2] == [f"flow:{legacy}"]
 
 
 def test_capital_retains_complete_sources_and_retries_incomplete_source(tmp_path, monkeypatch):

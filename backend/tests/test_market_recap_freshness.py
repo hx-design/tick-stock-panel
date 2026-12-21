@@ -55,6 +55,87 @@ async def test_cron_times_out_without_publishing_old_data(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_late_inputs_rearm_review_after_cron_gave_up(monkeypatch):
+    """回归 12-21 验收③: 到点任务超时跳过后, 管道重试成功发布输入要能补生成当日归档。"""
+    repo = object()
+    inputs = daily_pipeline._ReviewInputs(repo)
+    monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 11, 18, 45))
+    monkeypatch.setattr(daily_pipeline._prefs, "get_review_schedule",
+                        lambda: {"enabled": True, "hour": 15, "minute": 40})
+    generated = []
+
+    async def generate(repo_arg, day):
+        generated.append((repo_arg, day))
+
+    monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
+
+    # 15:40 的到点任务已超时跳过 (未认领生成权); 18:45 输入晚到 → 补触发一次
+    daily_pipeline._rearm_scheduled_review_if_due(repo, DAY)
+    await asyncio.sleep(0)
+    assert generated == [(repo, DAY)]
+
+    # 同日输入再次发布不重复生成 (claim 已消耗)
+    daily_pipeline._rearm_scheduled_review_if_due(repo, DAY)
+    await asyncio.sleep(0)
+    assert generated == [(repo, DAY)]
+
+
+@pytest.mark.asyncio
+async def test_rearm_before_schedule_time_or_disabled_stays_silent(monkeypatch):
+    repo = object()
+    inputs = daily_pipeline._ReviewInputs(repo)
+    monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
+
+    async def generate(*_):
+        pytest.fail("定时点未到或复盘关闭时不应补触发")
+
+    monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
+    # 定时点未到 (15:36 < 15:40): 交给原 cron
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 11, 15, 36))
+    monkeypatch.setattr(daily_pipeline._prefs, "get_review_schedule",
+                        lambda: {"enabled": True, "hour": 15, "minute": 40})
+    daily_pipeline._rearm_scheduled_review_if_due(repo, DAY)
+    await asyncio.sleep(0)
+    # 复盘关闭: 不补触发
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 11, 18, 45))
+    monkeypatch.setattr(daily_pipeline._prefs, "get_review_schedule",
+                        lambda: {"enabled": False, "hour": 15, "minute": 40})
+    daily_pipeline._rearm_scheduled_review_if_due(repo, DAY)
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_waiting_cron_and_late_publish_generate_only_once(monkeypatch):
+    """到点任务仍在等待输入时输入发布: 等待方与补跑方只有一个真正生成。"""
+    repo = object()
+    inputs = daily_pipeline._ReviewInputs(repo)
+    monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 11, 15, 41))
+    monkeypatch.setattr(daily_pipeline._prefs, "get_review_schedule",
+                        lambda: {"enabled": True, "hour": 15, "minute": 40})
+    generated = []
+
+    async def generate(repo_arg, day):
+        generated.append((repo_arg, day))
+
+    monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
+
+    scheduled = asyncio.create_task(daily_pipeline._scheduled_review_at(repo))
+    await asyncio.sleep(0)
+    assert not scheduled.done() and not generated
+    # 管道线程发布输入: publish 唤醒等待方, rearm 同时竞争认领
+    inputs.loop.call_soon_threadsafe(inputs.publish, DAY)
+    inputs.loop.call_soon_threadsafe(daily_pipeline._rearm_scheduled_review_if_due, repo, DAY)
+    await scheduled
+    await asyncio.sleep(0)
+    assert generated == [(repo, DAY)]
+
+
+@pytest.mark.asyncio
 async def test_stream_retry_never_archives_truncated_or_wrong_day_content(monkeypatch):
     attempts = []
 

@@ -4,6 +4,8 @@
   09:10 盘前 — 同步个股维表 instruments (全量覆盖)
   15:35 盘后 — 日K同步 + 增量除权因子 + enriched 计算 + 刷新视图
   (默认 15:35: 盘后固定价 15:30 终止 + 供应商日线定稿缓冲, 见 preferences)
+  盘后管道失败 → 当日 18:40/19:40 有限重试 (链式, 上次失败才挂下一次);
+  复盘输入晚到时补触发当日定时复盘 (scheduled=True 判重不变)
 
 盘后同步策略:
   日 K: QuoteService 交易时段已实时落盘 → 有数据时跳过 batch,首次拉 1 年区间
@@ -21,6 +23,7 @@ from pathlib import Path
 import polars as pl
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
@@ -1114,10 +1117,13 @@ def _run_tracked(fn, job_label: str) -> bool:
     return succeeded
 
 
-def _scheduled_pipeline_task(pipeline_fn) -> None:
-    """Run the scheduled lab cycle (weekly mining + daily guardian) after pipeline success."""
+def _scheduled_pipeline_task(pipeline_fn) -> bool:
+    """Run the scheduled lab cycle (weekly mining + daily guardian) after pipeline success.
+
+    返回管道任务是否成功（供当日有限重试决策；lab 软失败不影响该判定）。
+    """
     if not _run_tracked(pipeline_fn, "daily_pipeline"):
-        return
+        return False
     try:
         from app.services.lab_schedule import run_scheduled_lab
 
@@ -1127,6 +1133,7 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
         logger.exception(
             "scheduled lab enqueue failed; daily pipeline remains succeeded"
         )
+    return True
 
 
 # ================================================================
@@ -1135,6 +1142,11 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
 
 REVIEW_JOB_ID = "scheduled_review"
 _REVIEW_WAIT_SECONDS = 7200
+# 盘后管道调度失败后的当日有限重试时段（北京时间，链式挂载：上次失败才挂下一次）。
+# 12-21 案例: eltdx 网关瞬时 502 → 15:35 管道失败 → 定时复盘等到超时跳过，
+# 当日归档缺失且无后续重试。重试成功即发布复盘输入并补触发复盘。
+_PIPELINE_RETRY_JOB_ID = "daily_pipeline_retry"
+_PIPELINE_RETRY_SLOTS = ((18, 40), (19, 40))
 
 
 class _ReviewInputs:
@@ -1143,10 +1155,18 @@ class _ReviewInputs:
         self.loop = asyncio.get_running_loop()
         self.ready = asyncio.Event()
         self.day: date | None = None
+        self.claimed: date | None = None
 
     def publish(self, day: date) -> None:
         self.day = day
         self.ready.set()
+
+    def claim(self, day: date) -> bool:
+        """当日复盘生成权单次认领: 到点等待与晚到补跑只允许一方生成，防双跑。"""
+        if self.claimed == day:
+            return False
+        self.claimed = day
+        return True
 
     async def wait(self, day: date) -> bool:
         if self.day == day:
@@ -1160,6 +1180,8 @@ class _ReviewInputs:
 
 
 _review_inputs: _ReviewInputs | None = None
+# 晚到补跑的复盘任务引用: 防止被 GC 中断 (完成即移出)。
+_review_rearm_tasks: set[asyncio.Task] = set()
 
 
 def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
@@ -1190,9 +1212,33 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
         # 旧缓存可能与新 parquet 同日。让复盘按新分区重建，避免在管道线程内等待。
         repo.invalidate_enriched_asset("stock")
         inputs.loop.call_soon_threadsafe(inputs.publish, day)
+        # 输入晚到（管道失败后的当日重试 / 手动补跑）时补触发当日定时复盘：
+        # 到点任务若已超时跳过，这里让归档仍能生成。
+        inputs.loop.call_soon_threadsafe(_rearm_scheduled_review_if_due, repo, day)
         logger.info("scheduled review inputs ready: as_of=%s", day)
     except Exception:
         logger.exception("scheduled review input publication failed: as_of=%s", day)
+
+
+def _rearm_scheduled_review_if_due(repo, day: date) -> None:
+    """复盘输入在定时点之后才就绪时，直接补触发当日定时复盘。
+
+    仅当复盘开启、仍在同一交易日、定时点已过且当日生成权未被认领时触发；
+    scheduled=True 判重与推送门控保持在 _run_scheduled_review 内不变。
+    须在事件循环线程上调用（经 call_soon_threadsafe 进来）。
+    """
+    inputs = _review_inputs
+    if inputs is None or inputs.repo is not repo or cn_today() != day:
+        return
+    schedule = _prefs.get_review_schedule()
+    if not schedule["enabled"] or cn_now().time() < time(schedule["hour"], schedule["minute"]):
+        return  # 定时点未到: 交给原 cron job 到点等待
+    if not inputs.claim(day):
+        return  # 到点任务或更早的补跑已认领
+    logger.info("scheduled review re-armed by late inputs: as_of=%s", day)
+    task = asyncio.ensure_future(_run_scheduled_review(repo, day))
+    _review_rearm_tasks.add(task)
+    task.add_done_callback(_review_rearm_tasks.discard)
 
 
 async def _scheduled_review_at(repo) -> None:
@@ -1203,6 +1249,8 @@ async def _scheduled_review_at(repo) -> None:
     if not await inputs.wait(day) or cn_today() != day:
         logger.warning("scheduled review skipped: inputs not ready for as_of=%s", day)
         return
+    if not inputs.claim(day):
+        return  # 晚到输入补跑已认领当日生成
     schedule = _prefs.get_review_schedule()
     if not schedule["enabled"] or cn_now().time() < time(schedule["hour"], schedule["minute"]):
         return
@@ -1435,6 +1483,63 @@ def _maybe_push_review(content: str, meta: dict) -> None:
         logger.warning("review push error: %s", e)
 
 
+def _pipeline_retry_arm(scheduler, pipeline_task, attempt: int) -> None:
+    """管道调度失败后挂载当日重试（时段 18:40 / 19:40，链式：上次失败才挂下一次）。
+
+    取下一个尚未过去的重试时段；attempt 只限制总次数（至多两次）。
+    时段都已过则不再挂载（有界自愈，不跨日）。重试与调度/手动管道共用
+    _run_tracked 单飞守卫，不会并发写 parquet。
+    """
+    if attempt > len(_PIPELINE_RETRY_SLOTS):
+        logger.warning("盘后管道当日重试已用尽, 数据待次日管道或手动修正")
+        return
+    now = cn_now()
+    upcoming = [
+        now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        for hour, minute in _PIPELINE_RETRY_SLOTS
+        if now.replace(hour=hour, minute=minute, second=0, microsecond=0) > now
+    ]
+    if not upcoming:
+        logger.warning("盘后管道重试 %d 不再挂载: 当日重试时段已过", attempt)
+        return
+    run_at = upcoming[0]
+    scheduler.add_job(
+        _pipeline_retry_run,
+        trigger=DateTrigger(run_date=run_at),
+        args=[scheduler, pipeline_task, attempt],
+        id=_PIPELINE_RETRY_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=1800,
+    )
+    logger.warning("盘后管道失败, 已挂载当日重试 %d: %s", attempt, run_at.isoformat())
+
+
+def _pipeline_retry_run(scheduler, pipeline_task, attempt: int) -> None:
+    day = cn_today()
+    inputs = _review_inputs
+    if inputs is not None and inputs.day == day:
+        logger.info("盘后管道重试 %d 跳过: 当日复盘输入已就绪", attempt)
+        return
+    if _scheduled_pipeline_task(pipeline_task):
+        return
+    _pipeline_retry_arm(scheduler, pipeline_task, attempt + 1)
+
+
+def _scheduled_pipeline_with_retry(scheduler, pipeline_task) -> None:
+    """调度管道入口: 失败后挂载当日有限重试，成功即无动作。
+
+    复盘输入已发布（阶段软失败、核心数据完整）时不重试，避免为可选阶段
+    重复消耗拉取额度。
+    """
+    if _scheduled_pipeline_task(pipeline_task):
+        return
+    inputs = _review_inputs
+    if inputs is not None and inputs.day == cn_today():
+        logger.info("盘后管道失败但复盘输入已发布, 不挂载当日重试")
+        return
+    _pipeline_retry_arm(scheduler, pipeline_task, 1)
+
+
 def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
     """注册/更新定时复盘 job(工作日 mon-fri, Asia/Shanghai)。
 
@@ -1522,7 +1627,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         return result
 
     scheduler.add_job(
-        lambda: _scheduled_pipeline_task(_pipeline_then_refresh),
+        lambda: _scheduled_pipeline_with_retry(scheduler, _pipeline_then_refresh),
         trigger=CronTrigger(day_of_week="mon-fri",
                             hour=sched["hour"], minute=sched["minute"],
                             timezone="Asia/Shanghai"),
