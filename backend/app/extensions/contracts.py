@@ -119,6 +119,7 @@ class ExtCollector(ABC):
     default_mode: str = "timeseries"
     default_fields: tuple[dict[str, str], ...] = ()
     params_schema: ClassVar[Mapping[str, Any]] = {}
+    supports_backfill: ClassVar[bool] = False
 
     @abstractmethod
     def collect(self, context: ExtCollectorContext) -> ExtCollectorResult:

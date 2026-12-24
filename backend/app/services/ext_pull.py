@@ -723,9 +723,13 @@ async def backfill_history(
     data_dir,
     start: date,
     end: date,
+    *,
+    app_state=None,
 ) -> dict:
+    if config.pull and config.pull.collector:
+        return await _backfill_history(config, data_dir, start, end, app_state=app_state)
     async with _pull_client_scope():
-        return await _backfill_history(config, data_dir, start, end)
+        return await _backfill_history(config, data_dir, start, end, app_state=app_state)
 
 
 async def _backfill_history(
@@ -733,20 +737,37 @@ async def _backfill_history(
     data_dir,
     start: date,
     end: date,
+    *,
+    app_state=None,
 ) -> dict:
     """按本地交易日逐日回补 timeseries 历史分区 (幂等, 已有分区跳过)。
 
-    前提: 接口支持按日期查询 (pull.date_param 已配置)。交易日取本地日K
-    分区日期 —— 非交易日无人气数据, 也避免无谓请求。单日失败不中断,
-    汇总进 failed 清单返回; 该日无数据 (空响应或 404) 计入 empty 跳过。
+    支持两种来源:
+    - HTTP API: 需配置 pull.url 与 pull.date_param (接口支持按日期查询)。
+    - ExtCollector: 需配置 pull.collector 且采集器声明 ``supports_backfill = True``。
+
+    交易日取本地日K分区日期 —— 非交易日无行情数据, 也避免无谓请求。
+    单日失败不中断, 汇总进 failed 清单返回; 该日无数据 (空响应/404/跳过) 计入 empty。
     """
     if config.mode != "timeseries":
         raise ValueError("仅 timeseries 模式支持历史回补 (snapshot 无历史概念)")
     pull = config.pull
-    if not pull or not pull.url:
-        raise ValueError("拉取未配置或 URL 为空")
-    if not pull.date_param:
-        raise ValueError("接口未配置日期参数 (date_param) —— 需接口支持 ?日期参数= 历史查询")
+    is_collector = bool(pull and pull.collector)
+    if is_collector:
+        state = app_state if app_state is not None else pull_scheduler._app_state
+        registry = getattr(state, "extension_registry", None)
+        if registry is None:
+            raise RuntimeError(f"扩展注册表未就绪，无法解析采集器 '{pull.collector}'")
+        registered = registry.get_ext_collector(pull.collector)
+        if registered is None:
+            raise ValueError(f"未找到已注册的扩展采集器 '{pull.collector}'")
+        if not getattr(registered.implementation, "supports_backfill", False):
+            raise ValueError(f"扩展采集器 '{pull.collector}' 不支持历史回补")
+    else:
+        if not pull or not pull.url:
+            raise ValueError("拉取未配置或 URL 为空")
+        if not pull.date_param:
+            raise ValueError("接口未配置日期参数 (date_param) —— 需接口支持 ?日期参数= 历史查询")
     if start > end:
         raise ValueError("开始日期不能晚于结束日期")
     if (end - start).days + 1 > MAX_BACKFILL_DAYS:
@@ -766,6 +787,29 @@ async def _backfill_history(
         part = _day_partition(data_dir, config.id, d)
         if part.exists():
             skipped += 1
+            continue
+        if is_collector:
+            try:
+                result = await run_collector(
+                    config, d, data_dir, app_state=app_state, is_test=False,
+                )
+                if result.skipped_reason or (not result.rows and not result.allow_empty):
+                    empty += 1
+                else:
+                    rows_written += await run_ext_data_io(
+                        rows_to_parquet,
+                        list(result.rows),
+                        config,
+                        data_dir,
+                        snapshot_date=d,
+                        allow_empty=result.allow_empty,
+                        replace_partition=result.replace_partition,
+                    )
+                    fetched += 1
+            except Exception as e:  # noqa: BLE001 — 单日失败不阻断其余交易日回补
+                failed.append({"date": d.isoformat(), "reason": str(e)[:200]})
+            if i + 1 < len(days):
+                await asyncio.sleep(_BACKFILL_DAY_INTERVAL_S)
             continue
         try:
             rows = await fetch_rows_for_date(config, d)

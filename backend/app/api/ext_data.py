@@ -550,6 +550,7 @@ def list_collectors(request: Request):
                 ),
                 "default_fields": list(item.implementation.default_fields or ()),
                 "params_schema": dict(item.implementation.params_schema or {}),
+                "supports_backfill": bool(getattr(item.implementation, "supports_backfill", False)),
             }
             for item in registry.ext_collectors()
         ]
@@ -1407,7 +1408,9 @@ async def backfill_history_ep(
     from app.services.ext_pull import backfill_history
 
     try:
-        result = await backfill_history(config, _data_dir(request), start_d, end_d)
+        result = await backfill_history(
+            config, _data_dir(request), start_d, end_d, app_state=request.app.state,
+        )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     await run_ext_data_io(_refresh_views, request)
