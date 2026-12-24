@@ -824,14 +824,11 @@ async def _backfill_history(
                     consecutive_429 += 1
                     if consecutive_429 >= _BACKFILL_MAX_CONSECUTIVE_429:
                         rate_limited = True
-                        remaining = [
-                            dd for dd in days[i:]
-                            if not _day_partition(data_dir, config.id, dd).exists()
-                        ]
-                        failed.extend(
-                            {"date": dd.isoformat(), "reason": _RATE_LIMIT_ABORT_REASON}
-                            for dd in remaining
-                        )
+                        for dd in days[i:]:
+                            if _day_partition(data_dir, config.id, dd).exists():
+                                skipped += 1
+                            else:
+                                failed.append({"date": dd.isoformat(), "reason": _RATE_LIMIT_ABORT_REASON})
                         break
                     await asyncio.sleep(_BACKFILL_429_WAIT_S)
                     try:
@@ -881,9 +878,11 @@ async def _backfill_history(
                 consecutive_429 += 1
                 if consecutive_429 >= _BACKFILL_MAX_CONSECUTIVE_429:
                     rate_limited = True
-                    remaining = [dd for dd in days[i:] if not _day_partition(data_dir, config.id, dd).exists()]
-                    failed.extend({"date": dd.isoformat(), "reason": _RATE_LIMIT_ABORT_REASON}
-                                  for dd in remaining)
+                    for dd in days[i:]:
+                        if _day_partition(data_dir, config.id, dd).exists():
+                            skipped += 1
+                        else:
+                            failed.append({"date": dd.isoformat(), "reason": _RATE_LIMIT_ABORT_REASON})
                     break
                 await asyncio.sleep(_BACKFILL_429_WAIT_S)
                 try:

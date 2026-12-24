@@ -593,3 +593,143 @@ def test_ext_pull_collector_backfill_circuit_breaks_on_consecutive_429(tmp_path,
     # 第 5 日 (12-23) 不应被调用，直接在失败列表标记限流中止
     assert d_list[4] not in calls
     assert any(f["date"] == "2026-12-23" and "429" in f["reason"] for f in body["failed"])
+
+
+# ── 10. 二审 P0/P1/P2 边界回归测试 ──────────────────────────────────────────
+
+def test_concurrent_create_race_revalidates_strictly(tmp_path, monkeypatch):
+    """P0: create 撞 FileExistsError 后必须重读并严格校验，不兼容或不可读均拒写。"""
+    store = ExtConfigStore(tmp_path)
+    conflict_cfg = ExtConfig(
+        id=limit_reason.EXT_CONFIG_ID,
+        label="并发写入的快照表",
+        mode="snapshot",
+        fields=[ExtField("note", "string", "备注")],
+        pull=PullConfig(url="https://other.example/x", enabled=True),
+    )
+
+    # 模拟竞态：首次 get 返回 None，create 抛出 FileExistsError，随后 get 读到不兼容 snapshot 配置
+    real_get = ExtConfigStore.get
+    state = {"calls": 0}
+
+    def racing_get(self, config_id: str):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return None
+        return real_get(self, config_id)
+
+    def racing_create(self, _config: ExtConfig):
+        # 并发写手落盘了不兼容配置
+        store.upsert(conflict_cfg)
+        raise FileExistsError("already exists")
+
+    monkeypatch.setattr(ExtConfigStore, "get", racing_get)
+    monkeypatch.setattr(ExtConfigStore, "create", racing_create)
+
+    with pytest.raises(ValueError, match="不兼容"):
+        limit_reason.ensure_limit_reason_config(tmp_path, strict=True, force=False)
+    assert real_get(store, limit_reason.EXT_CONFIG_ID).mode == "snapshot"
+
+    # 竞态后重读也返回 None（配置损坏/不可读）-> 同样拒绝继续写入
+    monkeypatch.setattr(ExtConfigStore, "get", lambda _self, _cid: None)
+    with pytest.raises(ValueError, match="无法读取"):
+        limit_reason.ensure_limit_reason_config(tmp_path, strict=True, force=False)
+
+
+def test_duplicate_row_merge_does_not_mix_board_triplet():
+    """P1: 同票封板「4天3板」与炸板「3连板」合并时，禁止跨行混拼成三连板。"""
+    html = """<!doctype html>
+<html><body>
+<h1>2026年12月24日 A股涨停板复盘</h1>
+<h2>量子科技 1 只</h2>
+<table>
+  <tr><th>股票</th><th>板数</th><th>首封</th><th>状态</th><th>涨停原因</th></tr>
+  <tr>
+    <td><a href="/stock/002104">恒宝股份</a> <small>002104</small></td>
+    <td>4天3板</td>
+    <td>09:25</td>
+    <td>封板</td>
+    <td>量子安全 + eSIM</td>
+  </tr>
+</table>
+<h2>数字货币 1 只</h2>
+<table>
+  <tr><th>股票</th><th>板数</th><th>首封</th><th>状态</th><th>涨停原因</th></tr>
+  <tr>
+    <td><a href="/stock/002104">恒宝股份</a> <small>002104</small></td>
+    <td>3连板</td>
+    <td>09:25</td>
+    <td>炸板</td>
+    <td>数字货币</td>
+  </tr>
+</table>
+</body></html>
+"""
+    rows = limit_reason.parse_kanpanba_html(html, date(2026, 12, 24))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "封板"
+    assert row["theme"] == "量子科技/数字货币"
+    # 必须完整保留主行「4天3板」三字段语义，不得被炸板行「3连板」补成 boards=3
+    assert row["boards"] is None
+    assert row["total_boards"] == 3
+    assert row["board_text"] == "4天3板"
+
+
+def test_ext_pull_429_circuit_break_counts_tail_existing_partitions_as_skipped(tmp_path, monkeypatch):
+    """P2: 429 熔断后，尾段原本已存在的分区应计入 skipped_existing 而非漏计。"""
+    d_list = [
+        date(2026, 12, 17),
+        date(2026, 12, 18),
+        date(2026, 12, 21),
+        date(2026, 12, 22),
+        date(2026, 12, 23),
+    ]
+    _seed_kline_daily_days(tmp_path, d_list)
+
+    def fake_fetch(target_date: date, **_kw):
+        if target_date == d_list[0]:
+            html = SAMPLE_HTML_2026_12_23.replace("2026年12月23日", "2026年12月17日")
+            return html, f"https://www.kanpanba.com/limit/{target_date}"
+        raise limit_reason.RateLimitError(f"429 on {target_date}")
+
+    monkeypatch.setattr(limit_reason, "fetch_kanpanba_html", fake_fetch)
+    monkeypatch.setattr(limit_reason, "cn_today", lambda: date(2026, 12, 24))
+    monkeypatch.setattr(limit_reason, "cn_now", lambda: datetime(2026, 12, 24, 18, 0, tzinfo=CN_TZ))
+
+    from app.services import ext_pull
+
+    monkeypatch.setattr(ext_pull, "_BACKFILL_DAY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ext_pull, "_BACKFILL_429_WAIT_S", 0.0)
+
+    app = FastAPI()
+    app.include_router(ext_router)
+    registry, _ = configure_backend_extensions(app)
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        refresh_views=lambda: None,
+        clear_cache=lambda: None,
+        get_name_map=lambda _s=None: {},
+    )
+    app.state.extension_registry = registry
+    app.state.repo = repo
+    start_backend_extensions(
+        ExtensionContext(BACKEND_EXTENSION_API_VERSION, tmp_path, repo),
+        registry,
+    )
+
+    # 配置就绪后，预先写入尾段第 5 日 (12-23) 分区
+    tail_part = tmp_path / "ext_data" / limit_reason.EXT_CONFIG_ID / "timeseries" / "date=2026-12-23"
+    tail_part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame([{"symbol": "002017.SZ", "date": "2026-12-23"}]).write_parquet(tail_part / "part.parquet")
+
+    client = TestClient(app)
+    body = client.post(
+        f"/api/ext-data/{limit_reason.EXT_CONFIG_ID}/backfill?start=2026-12-17&end=2026-12-23"
+    ).json()
+    assert body["rate_limited"] is True
+    assert body["total_days"] == 5
+    assert body["fetched"] == 1
+    assert body["skipped_existing"] == 1  # 尾段已有分区 12-23 计入 skipped_existing
+    assert len(body["failed"]) == 3       # 仅 12-18, 12-21, 12-22 计入 failed
+    assert body["fetched"] + body["skipped_existing"] + body["empty"] + len(body["failed"]) == body["total_days"]

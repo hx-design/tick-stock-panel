@@ -294,11 +294,15 @@ def _merge_duplicate_row(first: dict[str, Any], second: dict[str, Any]) -> dict[
 
     if len(secondary["reason"]) > len(primary["reason"]):
         merged["reason"] = secondary["reason"]
-    if merged["boards"] is None and secondary["boards"] is not None:
+    # 板数三字段 (boards, total_boards, board_text) 作为整组保持一致，禁止跨行混拼
+    primary_has_board_info = (
+        bool(primary["board_text"])
+        or primary["boards"] is not None
+        or primary["total_boards"] is not None
+    )
+    if not primary_has_board_info:
         merged["boards"] = secondary["boards"]
-    if merged["total_boards"] is None and secondary["total_boards"] is not None:
         merged["total_boards"] = secondary["total_boards"]
-    if not merged["board_text"] and secondary["board_text"]:
         merged["board_text"] = secondary["board_text"]
     if not merged["name"] and secondary["name"]:
         merged["name"] = secondary["name"]
@@ -604,6 +608,31 @@ def validate_limit_reason_config(config: ExtConfig) -> list[str]:
     return issues
 
 
+def _resolve_existing_limit_reason_config(
+    store: ExtConfigStore,
+    existing: ExtConfig,
+    *,
+    strict: bool,
+    force: bool,
+) -> ExtConfig:
+    issues = validate_limit_reason_config(existing)
+    if not issues:
+        return existing
+    detail = "; ".join(issues)
+    if strict:
+        if not force:
+            raise ValueError(
+                f"已有扩展配置 '{EXT_CONFIG_ID}' 与涨停催化表契约不兼容 ({detail})，"
+                "拒绝覆盖写入；如确认替换请显式传 --force"
+            )
+        replaced = build_default_limit_reason_config()
+        store.upsert(replaced)
+        logger.warning("已按 --force 覆盖不兼容配置 %s (%s)", EXT_CONFIG_ID, detail)
+        return replaced
+    logger.warning("检测到扩展配置 %s 与默认契约不一致 (%s)，启动阶段保留现有配置", EXT_CONFIG_ID, detail)
+    return existing
+
+
 def ensure_limit_reason_config(
     data_dir: Path,
     *,
@@ -613,33 +642,26 @@ def ensure_limit_reason_config(
     """初始化或校验 ext_limit_reason 配置。
 
     - 启动钩子默认 ``strict=False``：已存在时不覆盖用户配置，仅在结构不兼容时记 warning。
-    - 回补写入 ``strict=True``：若已存在同名但不兼容配置（如 snapshot/其他采集器/缺列），
+    - 回补写入 ``strict=True``：若已存在同名但不兼容配置（含并发 create 冲突后重读），
       在未传 ``force=True`` 时抛出 ``ValueError`` 拒绝覆盖；显式 ``force=True`` 才以标准配置替换。
     """
     store = ExtConfigStore(data_dir)
     existing = store.get(EXT_CONFIG_ID)
     if existing is not None:
-        issues = validate_limit_reason_config(existing)
-        if not issues:
-            return existing
-        detail = "; ".join(issues)
-        if strict:
-            if not force:
-                raise ValueError(
-                    f"已有扩展配置 '{EXT_CONFIG_ID}' 与涨停催化表契约不兼容 ({detail})，"
-                    "拒绝覆盖写入；如确认替换请显式传 --force"
-                )
-            replaced = build_default_limit_reason_config()
-            store.upsert(replaced)
-            logger.warning("已按 --force 覆盖不兼容配置 %s (%s)", EXT_CONFIG_ID, detail)
-            return replaced
-        logger.warning("检测到扩展配置 %s 与默认契约不一致 (%s)，启动阶段保留现有配置", EXT_CONFIG_ID, detail)
-        return existing
+        return _resolve_existing_limit_reason_config(store, existing, strict=strict, force=force)
     config = build_default_limit_reason_config()
     try:
         store.create(config)
-    except FileExistsError:
-        return store.get(EXT_CONFIG_ID) or config
+    except FileExistsError as exc:
+        raced = store.get(EXT_CONFIG_ID)
+        if raced is None:
+            if strict:
+                raise ValueError(
+                    f"并发创建 '{EXT_CONFIG_ID}' 后无法读取已有配置，拒绝继续写入"
+                ) from exc
+            logger.warning("并发创建 %s 后未能读取已有配置，启动阶段跳过", EXT_CONFIG_ID)
+            return config
+        return _resolve_existing_limit_reason_config(store, raced, strict=strict, force=force)
     return config
 
 
