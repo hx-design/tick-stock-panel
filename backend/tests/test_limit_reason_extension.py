@@ -31,7 +31,7 @@ from app.extensions.contracts import (
 )
 from app.extensions.loader import configure_backend_extensions, start_backend_extensions
 from app.market_time import CN_TZ
-from app.services.ext_data import ExtConfigStore
+from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, PullConfig
 
 SAMPLE_HTML_2026_12_23 = """<!doctype html>
 <html><body>
@@ -111,9 +111,19 @@ def _seed_kline_daily_days(data_dir: Path, days: list[date]) -> None:
 # ── 1. 纯函数: 板数解析 & HTML 解析 & 去重 & 日期防污染 ─────────────────────
 
 def test_parse_boards_variants():
+    assert limit_reason.parse_board_counts("首板") == (1, 1)
+    assert limit_reason.parse_board_counts("2天2板") == (2, 2)
+    # 4天3板 为非连续涨停：连板数必须为 None，累计板数为 3
+    assert limit_reason.parse_board_counts("4天3板") == (None, 3)
+    assert limit_reason.parse_board_counts("8天4板") == (None, 4)
+    assert limit_reason.parse_board_counts("2天3板") == (None, None)
+    assert limit_reason.parse_board_counts("5连板") == (5, 5)
+    assert limit_reason.parse_board_counts("3板") == (3, 3)
+    assert limit_reason.parse_board_counts("-") == (None, None)
+
     assert limit_reason.parse_boards("首板") == 1
     assert limit_reason.parse_boards("2天2板") == 2
-    assert limit_reason.parse_boards("4天3板") == 3
+    assert limit_reason.parse_boards("4天3板") is None
     assert limit_reason.parse_boards("5连板") == 5
     assert limit_reason.parse_boards("3板") == 3
     assert limit_reason.parse_boards("-") is None
@@ -138,12 +148,17 @@ def test_parse_kanpanba_html_dedup_and_validation():
     assert hb["date"] == "2026-12-23"
     assert hb["theme"] == "量子科技/数据安全"
     assert hb["status"] == "封板"  # 封板优先于重复项中的炸板
-    assert hb["boards"] == 3
+    assert hb["boards"] is None    # 4天3板 非连续涨停，连板数置空
+    assert hb["total_boards"] == 3
     assert hb["board_text"] == "4天3板"
     assert "量子SIM" in hb["reason"]
     assert hb["source"] == "kanpanba"
     assert hb["source_url"] == "https://www.kanpanba.com/limit/2026-12-23"
     assert hb["collected_at"] == "2026-12-23T17:00:00+08:00"
+
+    dx = by_sym["002017.SZ"]
+    assert dx["boards"] == 2       # 2天2板 确认连续 2 连板
+    assert dx["total_boards"] == 2
 
     zt = by_sym["002197.SZ"]
     assert zt["name"] == "证通电子(维表)"
@@ -404,3 +419,177 @@ def test_backfill_limit_reason_dry_run_writes_nothing(tmp_path, monkeypatch):
     assert summary["fetched"] == 1
     assert summary["rows_written"] == 4
     assert not (tmp_path / "ext_data").exists()
+
+
+# ── 7. P0 回归: 不兼容配置冲突保护（无 --force 拒绝覆盖，--force 显式替换）────
+
+def test_backfill_rejects_incompatible_existing_config_unless_forced(tmp_path, monkeypatch):
+    d = date(2026, 12, 23)
+    store = ExtConfigStore(tmp_path)
+    # 预先存在同名 snapshot 配置（模式/采集器/字段均不兼容）
+    store.create(ExtConfig(
+        id=limit_reason.EXT_CONFIG_ID,
+        label="用户自有快照表",
+        mode="snapshot",
+        fields=[ExtField("note", "string", "备注")],
+        pull=PullConfig(url="https://custom.example/data", enabled=True),
+    ))
+    monkeypatch.setattr(
+        limit_reason,
+        "fetch_kanpanba_html",
+        lambda target_date, **_kw: (SAMPLE_HTML_2026_12_23, f"https://www.kanpanba.com/limit/{target_date}"),
+    )
+    monkeypatch.setattr(limit_reason, "cn_today", lambda: d)
+    monkeypatch.setattr(limit_reason, "cn_now", lambda: datetime(2026, 12, 23, 18, 0, tzinfo=CN_TZ))
+
+    with pytest.raises(ValueError, match="不兼容"):
+        limit_reason.backfill_limit_reason(tmp_path, dates=[d], force=False, interval_seconds=0.0)
+
+    # 原配置完好无损，未被覆盖
+    preserved = store.get(limit_reason.EXT_CONFIG_ID)
+    assert preserved is not None
+    assert preserved.mode == "snapshot"
+    assert preserved.label == "用户自有快照表"
+
+    # CLI 无 --force 同样拒绝并返回非零退出码
+    rc = limit_reason._cli(["--data-dir", str(tmp_path), "--dates", "2026-12-23"])
+    assert rc == 2
+    assert store.get(limit_reason.EXT_CONFIG_ID).mode == "snapshot"
+
+    # 显式 --force 才允许替换并落盘
+    res = limit_reason.backfill_limit_reason(tmp_path, dates=[d], force=True, interval_seconds=0.0)
+    assert res["fetched"] == 1
+    assert res["rows_written"] == 4
+    replaced = store.get(limit_reason.EXT_CONFIG_ID)
+    assert replaced is not None
+    assert replaced.mode == "timeseries"
+    assert replaced.pull is not None and replaced.pull.collector == limit_reason.COLLECTOR_ID
+
+
+# ── 8. P1 回归: days 边界校验（0 / 负数 / 超上限直接拒收）─────────────────────
+
+def test_days_bounds_rejected_in_resolver_and_cli(tmp_path):
+    days = [date(2026, 12, 18), date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23)]
+    _seed_kline_daily_days(tmp_path, days)
+
+    for bad in (0, -1, -20, 61, 100):
+        with pytest.raises(ValueError, match="days 参数非法"):
+            limit_reason.resolve_recent_trading_days(tmp_path, count=bad)
+        with pytest.raises(SystemExit) as exc_info:
+            limit_reason._cli(["--data-dir", str(tmp_path), "--days", str(bad), "--dry-run"])
+        assert exc_info.value.code == 2
+
+    assert limit_reason.resolve_recent_trading_days(tmp_path, count=1, end_date=date(2026, 12, 23)) == [
+        date(2026, 12, 23)
+    ]
+    assert len(limit_reason.resolve_recent_trading_days(tmp_path, count=3, end_date=date(2026, 12, 23))) == 3
+
+
+# ── 9. P1 回归: 连续 HTTP 429 熔断（CLI 回补与 ext_pull 采集器回补双覆盖）──────
+
+def test_fetch_429_raises_rate_limit_error_and_backfill_circuit_breaks(tmp_path, monkeypatch):
+    # 9a. fetch_kanpanba_html 429 重试耗尽抛出 RateLimitError(status_code=429)
+    def handler_429(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, text="Too Many Requests")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler_429)) as client,
+        pytest.raises(limit_reason.RateLimitError) as exc_info,
+    ):
+        limit_reason.fetch_kanpanba_html(
+            date(2026, 12, 23), max_retries=2, retry_backoff_seconds=0.0, client=client,
+        )
+    assert exc_info.value.status_code == 429
+
+    # 9b. backfill_limit_reason: 第 1 日成功，第 2/3/4 日连续 429 -> 熔断中止，第 5 日绝不再发请求
+    d_list = [
+        date(2026, 12, 17),
+        date(2026, 12, 18),
+        date(2026, 12, 21),
+        date(2026, 12, 22),
+        date(2026, 12, 23),
+    ]
+    calls: list[date] = []
+
+    def fake_fetch(target_date: date, **_kw):
+        calls.append(target_date)
+        if target_date == d_list[0]:
+            html = SAMPLE_HTML_2026_12_23.replace("2026年12月23日", "2026年12月17日")
+            return html, f"https://www.kanpanba.com/limit/{target_date}"
+        raise limit_reason.RateLimitError(f"429 on {target_date}")
+
+    monkeypatch.setattr(limit_reason, "fetch_kanpanba_html", fake_fetch)
+    monkeypatch.setattr(limit_reason, "cn_today", lambda: date(2026, 12, 24))
+    monkeypatch.setattr(limit_reason, "cn_now", lambda: datetime(2026, 12, 24, 18, 0, tzinfo=CN_TZ))
+
+    summary = limit_reason.backfill_limit_reason(
+        tmp_path,
+        dates=d_list,
+        interval_seconds=0.0,
+        max_consecutive_429=3,
+    )
+    assert summary["rate_limited"] is True
+    assert summary["fetched"] == 1
+    assert summary["rows_written"] == 4
+    # 第 5 日未被请求
+    assert calls == d_list[:4]
+    assert len(summary["failed"]) == 4
+    assert summary["failed"][-1]["date"] == d_list[4].isoformat()
+    assert "429" in summary["failed"][-1]["reason"]
+
+
+def test_ext_pull_collector_backfill_circuit_breaks_on_consecutive_429(tmp_path, monkeypatch):
+    d_list = [
+        date(2026, 12, 17),
+        date(2026, 12, 18),
+        date(2026, 12, 21),
+        date(2026, 12, 22),
+        date(2026, 12, 23),
+    ]
+    _seed_kline_daily_days(tmp_path, d_list)
+    calls: list[date] = []
+
+    def fake_fetch(target_date: date, **_kw):
+        calls.append(target_date)
+        if target_date == d_list[0]:
+            html = SAMPLE_HTML_2026_12_23.replace("2026年12月23日", "2026年12月17日")
+            return html, f"https://www.kanpanba.com/limit/{target_date}"
+        raise limit_reason.RateLimitError(f"429 on {target_date}")
+
+    monkeypatch.setattr(limit_reason, "fetch_kanpanba_html", fake_fetch)
+    monkeypatch.setattr(limit_reason, "cn_today", lambda: date(2026, 12, 24))
+    monkeypatch.setattr(limit_reason, "cn_now", lambda: datetime(2026, 12, 24, 18, 0, tzinfo=CN_TZ))
+
+    from app.services import ext_pull
+
+    monkeypatch.setattr(ext_pull, "_BACKFILL_DAY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ext_pull, "_BACKFILL_429_WAIT_S", 0.0)
+
+    app = FastAPI()
+    app.include_router(ext_router)
+    registry, _ = configure_backend_extensions(app)
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        refresh_views=lambda: None,
+        clear_cache=lambda: None,
+        get_name_map=lambda _s=None: {},
+    )
+    app.state.extension_registry = registry
+    app.state.repo = repo
+    start_backend_extensions(
+        ExtensionContext(BACKEND_EXTENSION_API_VERSION, tmp_path, repo),
+        registry,
+    )
+
+    client = TestClient(app)
+    resp = client.post(
+        f"/api/ext-data/{limit_reason.EXT_CONFIG_ID}/backfill?start=2026-12-17&end=2026-12-23"
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["rate_limited"] is True
+    assert body["fetched"] == 1
+    assert body["rows_written"] == 4
+    # 第 5 日 (12-23) 不应被调用，直接在失败列表标记限流中止
+    assert d_list[4] not in calls
+    assert any(f["date"] == "2026-12-23" and "429" in f["reason"] for f in body["failed"])

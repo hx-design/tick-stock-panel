@@ -708,10 +708,21 @@ _BACKFILL_MAX_CONSECUTIVE_429 = 3  # 连续 429 天数达到阈值 → 中止本
 _RATE_LIMIT_ABORT_REASON = "限流中止 (429), 稍后重跑回补可自动续补剩余日期"
 
 
-def _status_code(e: BaseException) -> int | None:
-    """从 httpx.HTTPStatusError 提取状态码; 非该类异常返回 None。"""
-    resp = getattr(e, "response", None)
-    return getattr(resp, "status_code", None)
+def _status_code(e: BaseException | None) -> int | None:
+    """从 httpx.HTTPStatusError、自定义异常或异常链提取 HTTP 状态码; 无则返回 None。"""
+    seen: set[int] = set()
+    cur: BaseException | None = e
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        direct = getattr(cur, "status_code", None)
+        if isinstance(direct, int):
+            return direct
+        resp = getattr(cur, "response", None)
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            return code
+        cur = cur.__cause__ or cur.__context__
+    return None
 
 
 def _day_partition(data_dir, config_id: str, day: date) -> Path:
@@ -783,6 +794,7 @@ async def _backfill_history(
     rows_written = 0
     failed: list[dict] = []
     consecutive_429 = 0  # 连续限流天数 (重试成功即清零); 达到阈值中止本次回补
+    rate_limited = False
     for i, d in enumerate(days):
         part = _day_partition(data_dir, config.id, d)
         if part.exists():
@@ -793,6 +805,7 @@ async def _backfill_history(
                 result = await run_collector(
                     config, d, data_dir, app_state=app_state, is_test=False,
                 )
+                consecutive_429 = 0
                 if result.skipped_reason or (not result.rows and not result.allow_empty):
                     empty += 1
                 else:
@@ -807,7 +820,43 @@ async def _backfill_history(
                     )
                     fetched += 1
             except Exception as e:  # noqa: BLE001 — 单日失败不阻断其余交易日回补
-                failed.append({"date": d.isoformat(), "reason": str(e)[:200]})
+                if _status_code(e) == 429:
+                    consecutive_429 += 1
+                    if consecutive_429 >= _BACKFILL_MAX_CONSECUTIVE_429:
+                        rate_limited = True
+                        remaining = [
+                            dd for dd in days[i:]
+                            if not _day_partition(data_dir, config.id, dd).exists()
+                        ]
+                        failed.extend(
+                            {"date": dd.isoformat(), "reason": _RATE_LIMIT_ABORT_REASON}
+                            for dd in remaining
+                        )
+                        break
+                    await asyncio.sleep(_BACKFILL_429_WAIT_S)
+                    try:
+                        result = await run_collector(
+                            config, d, data_dir, app_state=app_state, is_test=False,
+                        )
+                        consecutive_429 = 0
+                        if result.skipped_reason or (not result.rows and not result.allow_empty):
+                            empty += 1
+                        else:
+                            rows_written += await run_ext_data_io(
+                                rows_to_parquet,
+                                list(result.rows),
+                                config,
+                                data_dir,
+                                snapshot_date=d,
+                                allow_empty=result.allow_empty,
+                                replace_partition=result.replace_partition,
+                            )
+                            fetched += 1
+                    except Exception as e2:  # noqa: BLE001 — 退避重试仍失败记入 failed
+                        failed.append({"date": d.isoformat(), "reason": str(e2)[:200]})
+                else:
+                    consecutive_429 = 0
+                    failed.append({"date": d.isoformat(), "reason": str(e)[:200]})
             if i + 1 < len(days):
                 await asyncio.sleep(_BACKFILL_DAY_INTERVAL_S)
             continue
@@ -831,6 +880,7 @@ async def _backfill_history(
                 # 说明配额窗口已耗尽, 中止剩余天数 (幂等, 重跑即可续补)。
                 consecutive_429 += 1
                 if consecutive_429 >= _BACKFILL_MAX_CONSECUTIVE_429:
+                    rate_limited = True
                     remaining = [dd for dd in days[i:] if not _day_partition(data_dir, config.id, dd).exists()]
                     failed.extend({"date": dd.isoformat(), "reason": _RATE_LIMIT_ABORT_REASON}
                                   for dd in remaining)
@@ -860,6 +910,7 @@ async def _backfill_history(
         "empty": empty,
         "failed": failed,
         "rows_written": rows_written,
+        "rate_limited": rate_limited,
     }
 
 

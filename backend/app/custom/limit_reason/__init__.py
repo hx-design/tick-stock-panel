@@ -65,6 +65,16 @@ DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
 POST_CLOSE_START_TIME = dt_time(15, 0)
+MIN_BACKFILL_DAYS = 1
+MAX_BACKFILL_DAYS = 60
+DEFAULT_MAX_CONSECUTIVE_429 = 3
+RATE_LIMIT_ABORT_REASON = "连续触发 HTTP 429 限流熔断，已保留已完成日期，稍后重跑可幂等续补"
+
+
+class RateLimitError(RuntimeError):
+    """公开源返回 HTTP 429 且重试耗尽，供回补循环触发连续限流熔断。"""
+
+    status_code = 429
 
 _INVALID_REASONS = frozenset({"", "-", "—", "暂无", "未知", "无"})
 _VALID_STATUSES = frozenset({"封板", "炸板"})
@@ -86,6 +96,7 @@ LIMIT_REASON_FIELDS: tuple[dict[str, str], ...] = (
     {"name": "theme", "dtype": "string", "label": "当日主炒题材"},
     {"name": "reason", "dtype": "string", "label": "涨停原因明细"},
     {"name": "boards", "dtype": "int", "label": "连板数"},
+    {"name": "total_boards", "dtype": "int", "label": "累计板数"},
     {"name": "board_text", "dtype": "string", "label": "板数描述"},
     {"name": "status", "dtype": "string", "label": "封板状态"},
     {"name": "first_limit_time", "dtype": "string", "label": "首封时间"},
@@ -93,34 +104,57 @@ LIMIT_REASON_FIELDS: tuple[dict[str, str], ...] = (
     {"name": "source_url", "dtype": "string", "label": "来源链接"},
     {"name": "collected_at", "dtype": "string", "label": "采集时间"},
 )
+_REQUIRED_FIELD_DTYPES: dict[str, str] = {
+    "date": "string",
+    "name": "string",
+    "theme": "string",
+    "reason": "string",
+    "boards": "int",
+    "source": "string",
+    "source_url": "string",
+    "collected_at": "string",
+}
 
 
 def _clean_html_text(raw: str) -> str:
     return unescape(_HTML_TAG_RE.sub("", raw or "")).strip()
 
 
-def parse_boards(board_text: str | None) -> int | None:
-    """将复盘页板数描述解析为整数板数；未知或无法识别返回 None。
+def parse_board_counts(board_text: str | None) -> tuple[int | None, int | None]:
+    """解析复盘页板数描述，严格区分 ``(连板数, 累计板数)``。
 
     口径：
-    - ``首板`` -> ``1``
-    - ``3天3板`` / ``4天3板`` -> 取实际板数 ``M`` (``3``)，完整描述保留在 ``board_text``
-    - ``2连板`` / ``2板`` -> ``2``
+    - ``首板`` -> ``(1, 1)``
+    - ``N天M板`` 且 ``N == M``（如 ``3天3板``）-> ``(M, M)``（确定连续涨停）
+    - ``N天M板`` 且 ``N > M``（如 ``4天3板``）-> ``(None, M)``（非连续涨停，连板数置空，
+      累计板数保留在 ``total_boards``，原始文案保留在 ``board_text``）
+    - ``N连板`` / ``N板`` -> ``(N, N)``
+    - 未知或异常文本 -> ``(None, None)``
     """
     text = (board_text or "").strip()
     if not text or text in _INVALID_REASONS:
-        return None
+        return None, None
     if text == "首板":
-        return 1
+        return 1, 1
     m = _BOARDS_DAYS_RE.match(text)
     if m:
-        val = int(m.group(2))
-        return val if val > 0 else None
+        span_days = int(m.group(1))
+        hit_boards = int(m.group(2))
+        if span_days <= 0 or hit_boards <= 0 or hit_boards > span_days:
+            return None, None
+        consecutive = hit_boards if span_days == hit_boards else None
+        return consecutive, hit_boards
     m = _BOARDS_SIMPLE_RE.match(text)
     if m:
         val = int(m.group(1))
-        return val if val > 0 else None
-    return None
+        return (val, val) if val > 0 else (None, None)
+    return None, None
+
+
+def parse_boards(board_text: str | None) -> int | None:
+    """返回严格连板数（非连续 ``N天M板`` 返回 None，避免把断板累计误标为连板）。"""
+    consecutive, _total = parse_board_counts(board_text)
+    return consecutive
 
 
 def normalize_a_share_symbol(code: str, code_lookup: Mapping[str, str] | None = None) -> str | None:
@@ -207,7 +241,7 @@ def parse_kanpanba_html(
             stock_name = names.get(symbol) or html_name
 
             board_text = _clean_html_text(cells[1])
-            boards = parse_boards(board_text)
+            boards, total_boards = parse_board_counts(board_text)
             first_time = _clean_html_text(cells[2])
             if first_time in _INVALID_REASONS:
                 first_time = ""
@@ -219,6 +253,7 @@ def parse_kanpanba_html(
                 "theme": theme,
                 "reason": reason,
                 "boards": boards,
+                "total_boards": total_boards,
                 "board_text": board_text,
                 "status": status,
                 "first_limit_time": first_time,
@@ -237,6 +272,7 @@ def parse_kanpanba_html(
         key=lambda r: (
             0 if r["status"] == "封板" else 1,
             -(r["boards"] or 0),
+            -(r["total_boards"] or 0),
             r["theme"],
             r["symbol"],
         )
@@ -260,6 +296,9 @@ def _merge_duplicate_row(first: dict[str, Any], second: dict[str, Any]) -> dict[
         merged["reason"] = secondary["reason"]
     if merged["boards"] is None and secondary["boards"] is not None:
         merged["boards"] = secondary["boards"]
+    if merged["total_boards"] is None and secondary["total_boards"] is not None:
+        merged["total_boards"] = secondary["total_boards"]
+    if not merged["board_text"] and secondary["board_text"]:
         merged["board_text"] = secondary["board_text"]
     if not merged["name"] and secondary["name"]:
         merged["name"] = secondary["name"]
@@ -329,6 +368,10 @@ def fetch_kanpanba_html(
                 if attempt < attempts:
                     time.sleep(retry_backoff_seconds * (2 ** (attempt - 1)))
                     continue
+                if status == 429:
+                    raise RateLimitError(
+                        f"公开涨停复盘触发 429 限流 (重试 {attempts} 次后仍受限): {url}"
+                    ) from exc
                 raise RuntimeError(
                     f"拉取公开涨停复盘失败 (重试 {attempts} 次后仍出错): {exc}"
                 ) from exc
@@ -537,11 +580,60 @@ def build_default_limit_reason_config() -> ExtConfig:
     )
 
 
-def ensure_limit_reason_config(data_dir: Path) -> ExtConfig:
-    """首次启动时写入默认关闭的扩展表配置；已存在时绝不覆盖用户配置。"""
+def validate_limit_reason_config(config: ExtConfig) -> list[str]:
+    """校验已有扩展配置是否与 ext_limit_reason 契约兼容，返回不兼容项列表。"""
+    issues: list[str] = []
+    if config.id != EXT_CONFIG_ID:
+        issues.append(f"id 应为 {EXT_CONFIG_ID}，实际 {config.id}")
+    if config.mode != "timeseries":
+        issues.append(f"mode 应为 timeseries，实际 {config.mode}")
+    pull_collector = config.pull.collector if config.pull else None
+    if pull_collector != COLLECTOR_ID:
+        issues.append(f"collector 应为 {COLLECTOR_ID}，实际 {pull_collector or '未配置'}")
+    field_dtypes = {f.name: f.dtype for f in config.fields}
+    missing = [name for name in _REQUIRED_FIELD_DTYPES if name not in field_dtypes]
+    if missing:
+        issues.append(f"缺少必要字段: {', '.join(missing)}")
+    bad_types = [
+        f"{name}(期望 {expected}, 实际 {field_dtypes[name]})"
+        for name, expected in _REQUIRED_FIELD_DTYPES.items()
+        if name in field_dtypes and field_dtypes[name] != expected
+    ]
+    if bad_types:
+        issues.append(f"字段类型不兼容: {', '.join(bad_types)}")
+    return issues
+
+
+def ensure_limit_reason_config(
+    data_dir: Path,
+    *,
+    strict: bool = False,
+    force: bool = False,
+) -> ExtConfig:
+    """初始化或校验 ext_limit_reason 配置。
+
+    - 启动钩子默认 ``strict=False``：已存在时不覆盖用户配置，仅在结构不兼容时记 warning。
+    - 回补写入 ``strict=True``：若已存在同名但不兼容配置（如 snapshot/其他采集器/缺列），
+      在未传 ``force=True`` 时抛出 ``ValueError`` 拒绝覆盖；显式 ``force=True`` 才以标准配置替换。
+    """
     store = ExtConfigStore(data_dir)
     existing = store.get(EXT_CONFIG_ID)
     if existing is not None:
+        issues = validate_limit_reason_config(existing)
+        if not issues:
+            return existing
+        detail = "; ".join(issues)
+        if strict:
+            if not force:
+                raise ValueError(
+                    f"已有扩展配置 '{EXT_CONFIG_ID}' 与涨停催化表契约不兼容 ({detail})，"
+                    "拒绝覆盖写入；如确认替换请显式传 --force"
+                )
+            replaced = build_default_limit_reason_config()
+            store.upsert(replaced)
+            logger.warning("已按 --force 覆盖不兼容配置 %s (%s)", EXT_CONFIG_ID, detail)
+            return replaced
+        logger.warning("检测到扩展配置 %s 与默认契约不一致 (%s)，启动阶段保留现有配置", EXT_CONFIG_ID, detail)
         return existing
     config = build_default_limit_reason_config()
     try:
@@ -551,6 +643,28 @@ def ensure_limit_reason_config(data_dir: Path) -> ExtConfig:
     return config
 
 
+def _validate_days_window(count: int) -> int:
+    if isinstance(count, bool) or not isinstance(count, int) or not (MIN_BACKFILL_DAYS <= count <= MAX_BACKFILL_DAYS):
+        raise ValueError(
+            f"days 参数非法 ({count!r})，必须在 {MIN_BACKFILL_DAYS}..{MAX_BACKFILL_DAYS} 之间"
+        )
+    return count
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, RateLimitError) or getattr(cur, "status_code", None) == 429:
+            return True
+        resp = getattr(cur, "response", None)
+        if getattr(resp, "status_code", None) == 429:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def resolve_recent_trading_days(
     data_dir: Path,
     *,
@@ -558,14 +672,15 @@ def resolve_recent_trading_days(
     end_date: date | None = None,
 ) -> list[date]:
     """解析最近 N 个交易日：优先取本地日K交易日历，缺失时按公告休市日历推算。"""
+    n = _validate_days_window(count)
     end = end_date or cn_today()
     local_days = [d for d in _local_trading_days(data_dir) if d <= end]
     if local_days:
-        return local_days[-count:]
+        return local_days[-n:]
 
     out: list[date] = []
     cur = end
-    while len(out) < count:
+    while len(out) < n:
         if is_trading_session_day(cur):
             out.append(cur)
         cur = date.fromordinal(cur.toordinal() - 1)
@@ -582,24 +697,37 @@ def backfill_limit_reason(
     dry_run: bool = False,
     force: bool = False,
     interval_seconds: float = 0.3,
+    max_consecutive_429: int = DEFAULT_MAX_CONSECUTIVE_429,
     collector: LimitReasonCollector | None = None,
 ) -> dict[str, Any]:
     """按交易日列表回补或 dry-run 抽测 ext_limit_reason。
 
-    ``dry_run=True`` 时绝不创建配置或写入任何 Parquet 分区，仅返回解析统计与抽样行。
+    - ``dry_run=True`` 时绝不创建配置或写入任何 Parquet 分区，仅返回解析统计与抽样行。
+    - 非 ``dry_run`` 时先校验已有配置兼容性（模式/采集器/字段），冲突且无 ``force=True`` 直接拒绝。
+    - 连续触发 ``max_consecutive_429`` 次 HTTP 429 时立即熔断，返回 ``rate_limited=True`` 及已完成统计。
     """
-    target_days = sorted(set(dates)) if dates is not None else resolve_recent_trading_days(
-        data_dir, count=days, end_date=end_date,
-    )
+    if dates is not None:
+        target_days = sorted(set(dates))
+        if not target_days:
+            raise ValueError("dates 不能为空")
+        if len(target_days) > MAX_BACKFILL_DAYS:
+            raise ValueError(f"单次回补日期数上限为 {MAX_BACKFILL_DAYS}，收到 {len(target_days)}")
+    else:
+        target_days = resolve_recent_trading_days(
+            data_dir, count=days, end_date=end_date,
+        )
+    limit_429 = max(1, int(max_consecutive_429))
     impl = collector or LimitReasonCollector()
     config = build_default_limit_reason_config()
     if not dry_run:
-        config = ensure_limit_reason_config(data_dir)
+        config = ensure_limit_reason_config(data_dir, strict=True, force=force)
 
     fetched = skipped = empty = 0
     rows_written = 0
     failed: list[dict[str, str]] = []
     samples: dict[str, list[dict[str, Any]]] = {}
+    consecutive_429 = 0
+    rate_limited = False
 
     for idx, day in enumerate(target_days):
         if not dry_run and not force and _partition_has_rows(data_dir, config.id, day):
@@ -615,6 +743,7 @@ def backfill_limit_reason(
         )
         try:
             result = impl.collect(ctx)
+            consecutive_429 = 0
             if result.skipped_reason or not result.rows:
                 empty += 1
             else:
@@ -631,8 +760,21 @@ def backfill_limit_reason(
                         replace_partition=True,
                     )
                 fetched += 1
-        except Exception as exc:  # noqa: BLE001 — 单日失败不阻断其余交易日
-            failed.append({"date": day.isoformat(), "reason": str(exc)[:200]})
+        except Exception as exc:  # noqa: BLE001 — 单日失败不阻断其余交易日，连续 429 熔断
+            if _is_rate_limit_error(exc):
+                consecutive_429 += 1
+                failed.append({"date": day.isoformat(), "reason": str(exc)[:200]})
+                if consecutive_429 >= limit_429:
+                    rate_limited = True
+                    for rem in target_days[idx + 1:]:
+                        if not dry_run and not force and _partition_has_rows(data_dir, config.id, rem):
+                            skipped += 1
+                            continue
+                        failed.append({"date": rem.isoformat(), "reason": RATE_LIMIT_ABORT_REASON})
+                    break
+            else:
+                consecutive_429 = 0
+                failed.append({"date": day.isoformat(), "reason": str(exc)[:200]})
         if idx + 1 < len(target_days) and interval_seconds > 0:
             time.sleep(interval_seconds)
 
@@ -645,6 +787,7 @@ def backfill_limit_reason(
         "empty": empty,
         "failed": failed,
         "rows_written": rows_written,
+        "rate_limited": rate_limited,
         "samples": samples if dry_run else {},
     }
 
@@ -662,11 +805,16 @@ def _cli(argv: list[str] | None = None) -> int:
         description="TSP ext_limit_reason 涨停真实题材催化回补/干跑工具",
     )
     parser.add_argument("--data-dir", type=Path, required=True, help="TSP data 目录路径")
-    parser.add_argument("--days", type=int, default=20, help="回补近 N 个交易日 (默认 20)")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=20,
+        help=f"回补近 N 个交易日 (范围 {MIN_BACKFILL_DAYS}..{MAX_BACKFILL_DAYS}，默认 20)",
+    )
     parser.add_argument("--dates", type=str, default="", help="指定逗号分隔日期 YYYY-MM-DD,YYYY-MM-DD")
     parser.add_argument("--end-date", type=str, default="", help="截止日期 YYYY-MM-DD")
     parser.add_argument("--dry-run", action="store_true", help="仅拉取并解析，不写入任何文件")
-    parser.add_argument("--force", action="store_true", help="已有分区时强制重采覆盖")
+    parser.add_argument("--force", action="store_true", help="已有分区时强制重采覆盖，或强制覆盖不兼容配置")
     parser.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON 摘要")
     args = parser.parse_args(argv)
 
@@ -675,15 +823,21 @@ def _cli(argv: list[str] | None = None) -> int:
         if args.dates
         else None
     )
+    if explicit_dates is None and not (MIN_BACKFILL_DAYS <= args.days <= MAX_BACKFILL_DAYS):
+        parser.error(f"--days 必须在 {MIN_BACKFILL_DAYS}..{MAX_BACKFILL_DAYS} 之间，收到: {args.days}")
     end_d = date.fromisoformat(args.end_date) if args.end_date else None
-    summary = backfill_limit_reason(
-        args.data_dir,
-        dates=explicit_dates,
-        days=args.days,
-        end_date=end_d,
-        dry_run=args.dry_run,
-        force=args.force,
-    )
+    try:
+        summary = backfill_limit_reason(
+            args.data_dir,
+            dates=explicit_dates,
+            days=args.days,
+            end_date=end_d,
+            dry_run=args.dry_run,
+            force=args.force,
+        )
+    except ValueError as exc:
+        print(f"参数或配置校验失败: {exc}", file=sys.stderr)
+        return 2
     if args.as_json:
         compact = {
             **summary,
@@ -692,8 +846,9 @@ def _cli(argv: list[str] | None = None) -> int:
         print(json.dumps(compact, ensure_ascii=False, indent=2))
     else:
         mode = "DRY-RUN" if summary["dry_run"] else "BACKFILL"
+        rl_tag = " [RATE-LIMITED]" if summary.get("rate_limited") else ""
         print(
-            f"[{mode}] days={summary['total_days']} fetched={summary['fetched']} "
+            f"[{mode}]{rl_tag} days={summary['total_days']} fetched={summary['fetched']} "
             f"skipped={summary['skipped_existing']} empty={summary['empty']} "
             f"rows={summary['rows_written']} failed={len(summary['failed'])}"
         )
@@ -701,9 +856,10 @@ def _cli(argv: list[str] | None = None) -> int:
             themes = len({r["theme"] for r in day_rows})
             print(f"  {day_str}: {len(day_rows)} rows, {themes} themes")
             for row in day_rows[:5]:
+                b_info = f"连板={row['boards']}" if row["boards"] is not None else f"累计={row['total_boards']}"
                 print(
                     f"    {row['symbol']} {row['name']} | {row['theme']} | "
-                    f"{row['board_text']}({row['boards']}) {row['status']} | {row['reason']}"
+                    f"{row['board_text']}({b_info}) {row['status']} | {row['reason']}"
                 )
         for err in summary["failed"]:
             print(f"  FAILED {err['date']}: {err['reason']}", file=sys.stderr)
