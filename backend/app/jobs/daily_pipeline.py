@@ -1213,9 +1213,10 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
             return
         excluded: dict[str, str] = {}
         if stock_issue is not None:
-            # item 691 (复审收紧): 仅当恰好一只可定位 snapshot 残留、且分区
-            # 定版行数达到前一交易日可信样本的覆盖阈值时, 降级为「排除该票
-            # + 继续生成」; 多于一只/覆盖不足/其他 issue 一律拦死。
+            # item 691 (复审+二审收紧): 仅当恰好一只可定位 snapshot 残留 (逐票
+            # 判定, 晚时间戳定版行不掩盖残留)、且分区定版行数达到可信样本
+            # (最近 ≤5 更早分区定版行最大值) 的覆盖阈值时, 降级为「排除该票
+            # + 继续生成」; 多于一只/覆盖不足/样本不足/其他 issue 一律拦死。
             degrade = review_snapshot_exclusions(root, stock_issue)
             if degrade is None:
                 logger.warning(

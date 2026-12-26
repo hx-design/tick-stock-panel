@@ -1,13 +1,14 @@
-"""复盘输入门控降级 (item 691, 复审收紧版): 单票 snapshot 残留不再拦死整日复盘。
+"""复盘输入门控降级 (item 691, 复审+二审收紧): 单票 snapshot 残留不再拦死整日复盘。
 
 场景回放: 2026-12-25 688815.SH (羲禾科技上市首日) 当日无权威日线
 (盘后 batch 请求名单源自 instruments 维表, 当日维表源未收录新上市票),
 分区里只有实时快照行 (quote_ts=15:00:05 < CLOSE_CUTOFF 15:30),
 inspect_daily_partition 报 snapshot → 定时复盘输入被拦死, 整日复盘卡缺失。
 
-复审收紧后 (P1-1/P2-2): 仅**恰好一只**可定位残留、且当日定版行数达到
-前一交易日可信样本 (null 或 ≥截止线口径) 的 90% 才降级为「排除该票 +
-继续生成」; 两只及以上、覆盖不足、无可信样本一律拦死。
+收紧后规则: **逐票**判定 (单行晚时间戳定版行只豁免它自己, 不掩盖其他票
+的早窗口残留); 仅**恰好一只**可定位残留、且当日定版行数达到可信样本
+(最近 ≤5 个更早分区定版行最大值, 分母 ≥1000) 的 90% 才降级为
+「排除该票 + 继续生成」; 两只及以上、覆盖不足、样本不足一律拦死。
 """
 from __future__ import annotations
 
@@ -30,6 +31,10 @@ from app.services.data_integrity import (
 # 与 2026-12-25 案例同构: 周五分区, 前一交易日周四, 检查发生在历史日之后。
 DAY = date(2026, 12, 25)
 PREV = date(2026, 12, 24)
+PREV2 = date(2026, 12, 23)
+
+# 可信样本分母须 ≥ REVIEW_SNAPSHOT_MIN_SAMPLE_ROWS (1000), 测试夹具按此规模。
+SAMPLE_ROWS = 1200
 
 
 def _ts_ms(day: date, t: time) -> int:
@@ -58,22 +63,32 @@ def _snap_row(symbol: str, day: date, quote_ts: int) -> dict:
     return row
 
 
-def _write_prev_day(root, *, n_auth: int = 10, late_flush: int = 0) -> None:
+def _syms(prefix: str, count: int) -> list[str]:
+    return [f"{prefix}{i:04d}.SH" for i in range(count)]
+
+
+def _write_prev_day(root, *, n_auth: int = SAMPLE_ROWS, late_flush: int = 0, day: date = PREV) -> None:
     """前一交易日可信样本: n_auth 权威行 + late_flush 盘后定版行 (≥15:30)。"""
-    rows = [_auth_row(f"60000{i}.SH", PREV) for i in range(n_auth)]
-    rows += [_snap_row(f"60090{i}.SH", PREV, _ts_ms(PREV, time(16, 0))) for i in range(late_flush)]
-    _write_rows(root, "kline_daily", PREV, rows)
+    rows = [_auth_row(s, day) for s in _syms("6000", n_auth)]
+    rows += [_snap_row(s, day, _ts_ms(day, time(16, 0))) for s in _syms("6009", late_flush)]
+    _write_rows(root, "kline_daily", day, rows)
 
 
-def _write_today(root, *, n_auth: int = 10, snap_symbols: tuple[str, ...] = ("688815.SH",)) -> None:
-    """当日分区: n_auth 权威行 + 指定票的 15:00:05 快照残留行。"""
+def _write_today(
+    root, *, n_auth: int = SAMPLE_ROWS, snap_symbols: tuple[str, ...] = (),
+    late_symbols: tuple[str, ...] = (),
+) -> None:
+    """当日分区: n_auth 权威行 + 指定票的 15:00:05 早窗口快照残留行
+    + 指定票的 15:40:05 盘后定版行 (二审混合时间戳场景)。"""
     snap_ts = _ts_ms(DAY, time(15, 0, 5))  # 688815.SH 实际 quote_ts 时刻
-    rows = [_auth_row(f"60000{i}.SH", DAY) for i in range(n_auth)]
+    late_ts = _ts_ms(DAY, time(15, 40, 5))  # 二审实测用的晚于截止线的定版行
+    rows = [_auth_row(s, DAY) for s in _syms("6000", n_auth)]
     rows += [_snap_row(s, DAY, snap_ts) for s in snap_symbols]
+    rows += [_snap_row(s, DAY, late_ts) for s in late_symbols]
     _write_rows(root, "kline_daily", DAY, rows)
 
 
-# ── 降级判定 (review_snapshot_exclusions, 新签名 root + issue) ────────
+# ── 降级判定 (review_snapshot_exclusions) ────────────────────────────
 
 def test_clean_issue_degrades_to_empty_exclusions(tmp_path):
     assert review_snapshot_exclusions(tmp_path, None) == set()
@@ -81,25 +96,105 @@ def test_clean_issue_degrades_to_empty_exclusions(tmp_path):
 
 def test_single_locatable_symbol_with_coverage_is_excludable(tmp_path):
     # 镜像 2026-12-25 实况: 前日可信样本充分 + 当日权威主体 + 单票残留。
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, snap_symbols=("688815.SH",))
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert issue is not None and issue.kind == "snapshot"
     assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
 
 
-def test_late_flush_prev_day_counts_as_trusted_sample(tmp_path):
-    # 12-24 实测形态: 前日整场为盘后补写 (quote_ts≥15:30), 同样算可信样本。
-    _write_prev_day(tmp_path, n_auth=0, late_flush=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+# ── 二审 P1: 混合时间戳不得绕过单票门控 ──────────────────────────────
+
+@pytest.mark.parametrize("late", [0, 1], ids=["no-late-row", "with-late-row"])
+def test_mixed_timestamp_single_residue_degrades(tmp_path, late):
+    """99 权威 + 1 行 15:40 定版 + 1 只 15:00:05 残留 → 单票降级。
+
+    定版行存在与否不影响结果 (逐票判定, 晚时间戳行只豁免它自己)。
+    """
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(
+        tmp_path, n_auth=SAMPLE_ROWS,
+        snap_symbols=("688815.SH",),
+        late_symbols=("688999.SH",) * late,
+    )
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and set(issue.symbols) == {"688815.SH"}, "晚定版行不得掩盖早窗口残留"
+    assert issue.authoritative_rows == SAMPLE_ROWS + late
     assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
 
 
+@pytest.mark.parametrize("count", [2, 30])
+@pytest.mark.parametrize("late", [0, 1], ids=["no-late-row", "with-late-row"])
+def test_mixed_timestamp_multiple_residues_block(tmp_path, count, late):
+    """二审实测场景: 1 行晚定版 + N(2/30) 只早窗口残留 → 一律拦死。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(
+        tmp_path, n_auth=SAMPLE_ROWS,
+        snap_symbols=tuple(_syms("6001", count)),
+        late_symbols=("688999.SH",) * late,
+    )
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and len(issue.symbols) == count
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+def test_late_finalized_row_itself_is_not_a_defect(tmp_path):
+    """15:40:05 的定版行自身不构成缺陷 (盘后定版豁免该票)。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, late_symbols=("688999.SH",))
+    assert inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False) is None
+
+
+def test_whole_day_late_flush_exemption(tmp_path):
+    """整场盘后补写豁免正反例 (12-24 形态)。
+
+    正例: 全部行 ≥ 截止线 → 干净; 反例: 全场补写 + 1 只早窗口残留 →
+    该残留照常检出 (晚时间戳行不豁免其他票)。
+    """
+    late_ts = _ts_ms(DAY, time(20, 14, 15))  # 12-24 实际补写时刻
+    rows = [_snap_row(s, DAY, late_ts) for s in _syms("6000", SAMPLE_ROWS)]
+    _write_rows(tmp_path, "kline_daily", DAY, rows)
+    assert inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False) is None
+
+    # 反例: 同场补写 + 1 只 15:00:05 有成交残留
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    rows.append(_snap_row("688815.SH", DAY, _ts_ms(DAY, time(15, 0, 5))))
+    _write_rows(tmp_path, "kline_daily", DAY, rows)
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and set(issue.symbols) == {"688815.SH"}
+    assert issue.authoritative_rows == SAMPLE_ROWS  # 晚行计入定版
+    assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
+
+
+# ── 样本回看与分母下限 (二审建议) ─────────────────────────────────────
+
+def test_broken_prev_day_falls_back_to_earlier_partition(tmp_path):
+    """最近更早分区残缺 (5 行) → 取更早分区 (1200 行) 为样本, 降级不受影响。"""
+    _write_prev_day(tmp_path, n_auth=5, day=PREV)          # 残缺的昨日
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS, day=PREV2)  # 健康的前日
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None
+    assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
+
+
+def test_all_earlier_samples_below_floor_block(tmp_path):
+    """全部更早分区定版行低于分母下限 → 样本不足为凭, 按无样本拦死。"""
+    _write_prev_day(tmp_path, n_auth=5, day=PREV)
+    _write_prev_day(tmp_path, n_auth=8, day=PREV2)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and set(issue.symbols) == {"688815.SH"}
+    # 今日权威 10 行对残缺样本 8 行本可达标, 但样本分母过小 → 拦死
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+# ── 原有降级判定回归 ─────────────────────────────────────────────────
+
 def test_two_snapshot_symbols_block(tmp_path):
     """复审 P1-1: 恰好一只才降级, 两只即拦死。"""
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH", "688816.SH"))
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, snap_symbols=("688815.SH", "688816.SH"))
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert issue is not None and len(issue.symbols) == 2
     assert review_snapshot_exclusions(tmp_path, issue) is None
@@ -107,53 +202,53 @@ def test_two_snapshot_symbols_block(tmp_path):
 
 @pytest.mark.parametrize("count", [3, 20, 21, 30])
 def test_mixed_partition_with_multiple_residues_blocks(tmp_path, count):
-    """复审 P2-2: 权威主体 + N(3/20/21/30) 只残留 → 一律拦死 (不再有 20 只上限)。"""
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=tuple(f"6001{i:02d}.SH" for i in range(count)))
+    """权威主体 + N(3/20/21/30) 只残留 → 一律拦死。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, snap_symbols=tuple(_syms("6001", count)))
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert issue is not None and len(issue.symbols) == count
     assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
 def test_insufficient_authoritative_coverage_blocks(tmp_path):
-    """复审 P1-1: 单票残留但权威覆盖不足 (10/100 < 90%) → 拦死。"""
-    _write_prev_day(tmp_path, n_auth=100)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    """单票残留但权威覆盖不足 (100/1200 < 90%) → 拦死。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=100, snap_symbols=("688815.SH",))
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert issue is not None and set(issue.symbols) == {"688815.SH"}
     assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
 def test_coverage_at_threshold_still_degrades(tmp_path):
-    """边界: 覆盖率恰为 90% (9/10) 仍降级。"""
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=9, snap_symbols=("688815.SH",))
+    """边界: 覆盖率恰为 90% (1080/1200) 仍降级。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=1080, snap_symbols=("688815.SH",))
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
 
 
 def test_no_prev_partition_blocks(tmp_path):
     """无可信交易日样本 (首日/孤岛分区) → 不能证明分区完整 → 拦死。"""
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, snap_symbols=("688815.SH",))
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert issue is not None
     assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
 def test_all_snapshot_partition_still_blocks(tmp_path):
-    """停机日形态 (整分区快照、无权威行) 降级判定必须返回 None。"""
-    _write_prev_day(tmp_path, n_auth=10)
+    """停机日形态 (整分区快照、无定版行) 降级判定必须返回 None。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
     snap_ts = _ts_ms(DAY, time(10, 30))
-    rows = [_snap_row(f"60000{i}.SH", DAY, snap_ts) for i in range(5)]
+    rows = [_snap_row(s, DAY, snap_ts) for s in _syms("6000", 5)]
     _write_rows(tmp_path, "kline_daily", DAY, rows)
     issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
     assert issue is not None and issue.kind == "snapshot"
     assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
-def test_direct_issue_without_authoritative_rows_blocks(tmp_path):
+def test_direct_issue_without_trusted_rows_blocks(tmp_path):
     # 直接构造: authoritative_rows=0/None 时即使单票也不可降级。
-    _write_prev_day(tmp_path, n_auth=10)
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
     for rows in (0, None):
         issue = IntegrityIssue(
             DAY, "kline_daily", "snapshot", symbols=("688815.SH",), authoritative_rows=rows,
@@ -305,40 +400,46 @@ async def _publish_and_collect(monkeypatch, tmp_path, *, latest_enriched=DAY, pa
 
 
 @pytest.mark.asyncio
-async def test_publish_inputs_degrades_single_snapshot_and_publishes(monkeypatch, tmp_path):
-    """复盘门控实弹: 覆盖充分 + 单票快照残留 → 输入照常发布 + 排除清单随行。"""
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+async def test_publish_inputs_degrades_mixed_timestamp_single_residue(monkeypatch, tmp_path):
+    """二审 P1 门控实弹: 1 行晚定版 + 1 只早窗口残留 → 发布且排除集非空。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(
+        tmp_path, n_auth=SAMPLE_ROWS,
+        snap_symbols=("688815.SH",), late_symbols=("688999.SH",),
+    )
     inputs = await _publish_and_collect(monkeypatch, tmp_path)
-    assert inputs.ready.is_set(), "单票 snapshot 残留不应再拦死复盘输入发布"
+    assert inputs.ready.is_set(), "单票残留不应被晚定版行掩盖而误判干净或拦死"
     assert set(inputs.excluded) == {"688815.SH"}
     assert "缺少权威日K" in inputs.excluded["688815.SH"]
 
 
 @pytest.mark.asyncio
-async def test_publish_inputs_blocks_two_residues(monkeypatch, tmp_path):
-    """复审 P1-1 实弹: 两只残留 → 拦死。"""
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH", "688816.SH"))
+async def test_publish_inputs_blocks_mixed_timestamp_two_residues(monkeypatch, tmp_path):
+    """二审 P1 门控实弹: 1 行晚定版 + 2 只早窗口残留 → 拦死。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(
+        tmp_path, n_auth=SAMPLE_ROWS,
+        snap_symbols=("688815.SH", "688816.SH"), late_symbols=("688999.SH",),
+    )
     inputs = await _publish_and_collect(monkeypatch, tmp_path)
     assert not inputs.ready.is_set()
 
 
 @pytest.mark.asyncio
 async def test_publish_inputs_blocks_insufficient_coverage(monkeypatch, tmp_path):
-    """复审 P1-1 实弹: 单票残留但权威覆盖不足 → 拦死。"""
-    _write_prev_day(tmp_path, n_auth=100)
-    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    """单票残留但权威覆盖不足 → 拦死。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=100, snap_symbols=("688815.SH",))
     inputs = await _publish_and_collect(monkeypatch, tmp_path)
     assert not inputs.ready.is_set()
 
 
 @pytest.mark.asyncio
 async def test_publish_inputs_still_blocks_for_whole_snapshot_partition(monkeypatch, tmp_path):
-    """停机日形态 (整分区快照、无权威行) 门控必须继续拦死。"""
-    _write_prev_day(tmp_path, n_auth=10)
+    """停机日形态 (整分区快照、无定版行) 门控必须继续拦死。"""
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
     snap_ts = _ts_ms(DAY, time(10, 30))
-    rows = [_snap_row(f"60000{i}.SH", DAY, snap_ts) for i in range(5)]
+    rows = [_snap_row(s, DAY, snap_ts) for s in _syms("6000", 5)]
     _write_rows(tmp_path, "kline_daily", DAY, rows)
     inputs = await _publish_and_collect(monkeypatch, tmp_path)
     assert not inputs.ready.is_set()
@@ -347,8 +448,8 @@ async def test_publish_inputs_still_blocks_for_whole_snapshot_partition(monkeypa
 @pytest.mark.asyncio
 async def test_publish_inputs_still_blocks_when_enriched_lags(monkeypatch, tmp_path):
     """latest_enriched 落后于当日: 与残留无关, 仍拦死 (原行为锁定)。"""
-    _write_prev_day(tmp_path, n_auth=10)
-    _write_today(tmp_path, n_auth=10, snap_symbols=())
+    _write_prev_day(tmp_path, n_auth=SAMPLE_ROWS)
+    _write_today(tmp_path, n_auth=SAMPLE_ROWS, snap_symbols=())
     inputs = await _publish_and_collect(
         monkeypatch, tmp_path, latest_enriched=date(2026, 12, 24),
     )

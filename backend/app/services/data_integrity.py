@@ -68,8 +68,9 @@ class IntegrityIssue:
     symbols: tuple[str, ...] = ()
     reason: str = ""
     files: tuple[str, ...] = ()
-    # snapshot issue 附带: 分区内 quote_ts=null 的权威行数 (item 691 降级判定用;
-    # 0 = 分区整体仍是快照, 复盘门控不可降级)。其余 kind 不填 (None)。
+    # snapshot issue 附带: 分区定版行数 (quote_ts=null 权威 + ≥CLOSE_CUTOFF
+    # 盘后定版), 供 item 691 复盘覆盖校验; 0 = 分区主体仍是快照 (停机形态)。
+    # 其余 kind 不填 (None)。
     authoritative_rows: int | None = None
 
 
@@ -210,44 +211,59 @@ def _is_snapshot(day: date, quote_ts_ms: int | None) -> bool:
 
 
 def _partition_snapshot_defects(
-    day: date, part_dir: Path, quote_ts_max_ms: int | None
+    day: date, part_dir: Path
 ) -> tuple[set[str] | None, int]:
-    """分区级快照判定 → (缺陷 symbol 集合, 权威行数) (issue #514: 判坏下沉到 symbol 级)。
+    """逐票快照残留判定 → (缺陷 symbol 集合, 定版行数) (二审 P1 重写)。
 
-    batch 行用 null quote_ts 标识权威历史。实时轮询曾把停牌股票的 09:15、
-    零成交记录写入分区; 后续 batch 会过滤停牌日, merge-upsert 因而留下这些
-    孤立行。旧逻辑「任一行有成交即判坏整分区」会让 4 行残留触发全市场重拉。
+    按逐票 quote_ts 判定 (不取分区最大时间戳短路): 单行晚于截止线的定版
+    行只豁免它自己, 不能掩盖其他票早于截止线的盘中快照残留 (二审实测:
+    99 行 null + 1 行 15:40 定版 + N 只 15:00:05 有成交快照曾整体绕过检测、
+    复盘照常发布且排除集为空)。每票一行, 判定规则:
 
-    defects 返回语义:
+    - null                        → 权威 batch 行 (定版)
+    - ≥ CLOSE_CUTOFF (15:30)      → 盘后定版 (close_final / 整场补写, 12-24 形态)
+    - [15:00, 15:30) 且 .BJ       → 北交所收盘定版行 (15:00 收盘, 无盘后固定价);
+                                    整分区无 batch 行时沿用旧 fail-closed 记可疑
+    - [0:00, 15:30) 其余           → 盘中快照残留; 有成交且无定版行 → 缺陷
+
+    整场盘后补写日 (全部行 ≥ 截止线) 自然无残留, 豁免保持且不可被单行晚
+    时间戳伪造 —— 豁免的本质是「该票自己没有早窗口行」, 逐票判定下单行
+    晚时间戳只豁免它自己。
+
+    defects 返回语义 (与旧版一致):
     - None      : 无法判定但按坏处理 (volume/amount 列缺失 / 读失败 / 无 symbol
                   列却有成交残留) — 保守 fail-closed, 修复回退全市场;
-    - 空集合    : 分区干净 (残留 symbol 均已有权威行, 或仅零成交残留且权威行占多数);
-    - 非空集合  : 恰好这些 symbol 在窗口内写了有成交实时行且无权威行 → 只修它们。
+    - 空集合    : 分区干净 (残留 symbol 均已有定版行, 或仅零成交残留且定版行占多数);
+    - 非空集合  : 恰好这些 symbol 有成交残留且无定版行 → 只修/只排除它们。
 
-    authoritative_rows: 分区内 quote_ts=null 的行数。0 = 整分区尚无盘后权威行
-    (停机日形态), 复盘门控不可降级放行 (item 691)。
+    trusted_rows: 定版行数 (null + ≥截止线), 供复盘覆盖校验 (item 691)。
+    BJ [15:00,15:30) 行不计入 (与样本口径 _partition_trusted_rows 一致, 保守)。
     """
-    if not _is_snapshot(day, quote_ts_max_ms):
-        return set(), 0
-
     start_ms = int(datetime.combine(day, dt_time.min, tzinfo=CN_TZ).timestamp() * 1000)
     cutoff_ms = int(datetime.combine(day, CLOSE_CUTOFF, tzinfo=CN_TZ).timestamp() * 1000)
     # 北交所 15:00 收盘、无 15:05-15:30 盘后固定价交易; 沪深已由盘后 batch 落权威行时,
     # 仅含沪深的日K源(如 eltdx_rpc)不会覆写北交所, 15:00 后的 close_final 定版视为有效。
     bj_cutoff_ms = int(datetime.combine(day, dt_time(15, 0), tzinfo=CN_TZ).timestamp() * 1000)
-    authoritative_rows = 0
+    null_rows = 0
+    trusted_rows = 0
     suspicious_rows = 0
-    authoritative_symbols: set[str] = set()
+    trusted_symbols: set[str] = set()
     suspicious_symbols: set[str] = set()  # 窗口内实时行的 symbol (含零成交)
     active_symbols: set[str] = set()  # 窗口内且有成交的实时行 symbol
-    bj_post_close_rows = 0
-    bj_post_close_symbols: set[str] = set()
-    bj_post_close_active: set[str] = set()
+    bj_post_rows = 0
+    bj_post_symbols: set[str] = set()
+    bj_post_active: set[str] = set()
 
     for path in sorted(part_dir.glob("*.parquet")):
         try:
             schema = pl.scan_parquet(path, glob=False).collect_schema()
             if "quote_ts" not in schema:
+                # 纯 batch 文件 (无 quote_ts 列): 全部为权威定版行
+                import pyarrow.parquet as pq
+
+                batch_file_rows = pq.read_metadata(path).num_rows
+                null_rows += batch_file_rows
+                trusted_rows += batch_file_rows
                 continue
             columns = [
                 name for name in ("symbol", "quote_ts", "volume", "amount")
@@ -257,10 +273,13 @@ def _partition_snapshot_defects(
                 pl.col("quote_ts").cast(pl.Int64, strict=False),
             )
             has_symbol = "symbol" in frame.columns
-            authoritative = frame.filter(pl.col("quote_ts").is_null())
-            authoritative_rows += authoritative.height
+            null_rows += frame.filter(pl.col("quote_ts").is_null()).height
+            trusted = frame.filter(
+                pl.col("quote_ts").is_null() | (pl.col("quote_ts") >= cutoff_ms)
+            )
+            trusted_rows += trusted.height
             if has_symbol:
-                authoritative_symbols.update(authoritative["symbol"].drop_nulls().to_list())
+                trusted_symbols.update(trusted["symbol"].drop_nulls().to_list())
             suspicious = frame.filter(
                 pl.col("quote_ts").is_between(start_ms, cutoff_ms, closed="left")
             )
@@ -271,7 +290,11 @@ def _partition_snapshot_defects(
                 name for name in ("volume", "amount") if name in suspicious.columns
             ]
             if not activity_columns:
-                return None, authoritative_rows
+                return None, trusted_rows
+            active_expr = pl.any_horizontal(
+                pl.col(name).cast(pl.Float64, strict=False).fill_null(0) > 0
+                for name in activity_columns
+            )
             if has_symbol:
                 bj_mask = (
                     pl.col("symbol").cast(pl.Utf8, strict=False).str.ends_with(".BJ").fill_null(False)
@@ -284,46 +307,44 @@ def _partition_snapshot_defects(
                 non_bj_post = suspicious
 
             suspicious_rows += non_bj_post.height
-            bj_post_close_rows += bj_post.height
+            bj_post_rows += bj_post.height
 
-            active_expr = pl.any_horizontal(
-                pl.col(name).cast(pl.Float64, strict=False).fill_null(0) > 0
-                for name in activity_columns
-            )
             active = non_bj_post.filter(active_expr)
             if has_symbol:
                 suspicious_symbols.update(non_bj_post["symbol"].drop_nulls().to_list())
                 active_symbols.update(active["symbol"].drop_nulls().to_list())
                 if not bj_post.is_empty():
-                    bj_post_close_symbols.update(bj_post["symbol"].drop_nulls().to_list())
-                    bj_post_close_active.update(
+                    bj_post_symbols.update(bj_post["symbol"].drop_nulls().to_list())
+                    bj_post_active.update(
                         bj_post.filter(active_expr)["symbol"].drop_nulls().to_list()
                     )
             elif active.height > 0:
-                return None, authoritative_rows  # 无 symbol 列却存在成交残留, 无法定位 → 整分区保守判坏
+                return None, trusted_rows  # 无 symbol 列却存在成交残留, 无法定位 → 整分区保守判坏
         except Exception as e:
             logger.debug("snapshot residue scan skipped %s: %s", path, e)
-            return None, authoritative_rows
+            return None, trusted_rows
 
-    if authoritative_rows == 0:
-        # 整分区尚无盘后权威行 → 仍按未完成盘后同步 fail-closed 判坏
-        suspicious_rows += bj_post_close_rows
-        suspicious_symbols |= bj_post_close_symbols
-        active_symbols |= bj_post_close_active
+    if null_rows == 0:
+        # 整分区尚无 batch 权威行: 整场 ≥截止线补写 (12-24 形态) 仍干净
+        # (那些行不在 [15:00,15:30) 窗口), 但 BJ [15:00,15:30) 收盘定版行
+        # 不能单独证明分区完整 → 沿用旧 fail-closed 记为可疑。
+        suspicious_rows += bj_post_rows
+        suspicious_symbols |= bj_post_symbols
+        active_symbols |= bj_post_active
 
     if active_symbols:
-        # 有成交残留: 只把「无权威行」的 symbol 记为缺陷; 两行兼有 = 无害滞后残留。
-        return active_symbols - authoritative_symbols, authoritative_rows
-    # 零成交残留: 沿用旧比例兜底 (权威行不占多数 → 整分区仍判坏, 现有行为锁定)。
-    if suspicious_rows > 0 and authoritative_rows <= suspicious_rows:
-        defects = suspicious_symbols - authoritative_symbols
-        return (defects or None), authoritative_rows  # 定位不到 symbol → 按未知处理
-    return set(), authoritative_rows
+        # 有成交残留: 只把「无定版行」的 symbol 记为缺陷; 两行兼有 = 无害滞后残留。
+        return active_symbols - trusted_symbols, trusted_rows
+    # 零成交残留: 沿用旧比例兜底 (定版行不占多数 → 整分区仍判坏, 现有行为锁定)。
+    if suspicious_rows > 0 and trusted_rows <= suspicious_rows:
+        defects = suspicious_symbols - trusted_symbols
+        return (defects or None), trusted_rows  # 定位不到 symbol → 按未知处理
+    return set(), trusted_rows
 
 
-def _partition_is_snapshot(day: date, part_dir: Path, quote_ts_max_ms: int | None) -> bool:
-    """整个分区是否仍是盘中快照 (旧布尔口径, 供既有调用方; 内部走 symbol 级判据)。"""
-    defects, _ = _partition_snapshot_defects(day, part_dir, quote_ts_max_ms)
+def _partition_is_snapshot(day: date, part_dir: Path) -> bool:
+    """整个分区是否仍是盘中快照 (旧布尔口径, 供既有调用方; 内部走逐票判据)。"""
+    defects, _ = _partition_snapshot_defects(day, part_dir)
     return defects is None or bool(defects)
 
 
@@ -337,23 +358,30 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
     if problem:
         kind, reason, files, symbols = problem
         return IntegrityIssue(day, table, kind, symbols=symbols, reason=reason, files=files)
-    defects, authoritative_rows = _partition_snapshot_defects(day, part, _quote_ts_max_ms(part))
+    defects, trusted_rows = _partition_snapshot_defects(day, part)
     if defects is None or defects:
         return IntegrityIssue(
             day, table, "snapshot",
             symbols=tuple(sorted(defects)) if defects else (),
-            authoritative_rows=authoritative_rows,
+            authoritative_rows=trusted_rows,
         )
     return None
 
 
-# ── 复盘输入门控降级 (item 691, 复审后收紧) ─────────────────────────
+# ── 复盘输入门控降级 (item 691, 复审+二审收紧) ───────────────────────
 # 2026-12-25 (688815.SH 羲禾科技上市首日): 盘后 batch 请求名单源自 instruments
 # 维表, 当日维表源未收录新上市票 → 该票只有实时快照行 → inspect_daily_partition
 # 报 snapshot, 定时复盘输入被拦死, 整日复盘卡缺失。
-# 降级条件 (复审 P1-1 收紧): 只接受**恰好一只**可定位残留, 且分区定稿行数
-# 达到前一交易日可信样本的 REVIEW_SNAPSHOT_MIN_COVERAGE, 否则一律拦死。
+# 降级条件: 只接受**恰好一只**可定位残留 (逐票判定, 单行晚时间戳定版行不
+# 掩盖其他票的早窗口残留), 且分区定版行数达到可信样本的
+# REVIEW_SNAPSHOT_MIN_COVERAGE, 否则一律拦死。
+# 可信样本取最近 ≤5 个更早分区中定版行数最大者 (单个残缺日拉低分母 → 取更早),
+# 且分母 ≥ REVIEW_SNAPSHOT_MIN_SAMPLE_ROWS (样本分区自身残缺 → 按无样本拦死)。
 REVIEW_SNAPSHOT_MIN_COVERAGE = 0.9
+REVIEW_SNAPSHOT_SAMPLE_LOOKBACK = 5
+# 样本分母下限实证: 生产 kline_daily 2026-12-16~12-25 各日定版行 5223~5576,
+# 下限取 1000 (≈ 观测最小值的 19%) — 拦住残缺样本分区, 兼容较小部署的余量。
+REVIEW_SNAPSHOT_MIN_SAMPLE_ROWS = 1000
 
 
 def _partition_trusted_rows(part: Path, day: date) -> int | None:
@@ -384,12 +412,17 @@ def _partition_trusted_rows(part: Path, day: date) -> int | None:
     return rows
 
 
-def _prev_trading_day_trusted_rows(root: Path, table: str, day: date) -> int | None:
-    """同表最近一个更早分区的定版行数 (可信交易日样本); 无更早分区 → None。"""
+def _trusted_sample_rows(root: Path, table: str, day: date) -> int | None:
+    """同表最近 ≤REVIEW_SNAPSHOT_SAMPLE_LOOKBACK 个更早分区中最大的定版行数 (可信样本)。
+
+    取 max 而非最近一个: 「最近更早分区残缺」(定版行骤减, 如 batch 失败日)
+    不拉低分母, 等效于取更早的好分区。全部更早分区读失败或定版行数低于
+    REVIEW_SNAPSHOT_MIN_SAMPLE_ROWS → None (样本本身不足为凭, 按无样本拦死)。
+    """
     base = Path(root) / table
     if not base.is_dir():
         return None
-    prev: tuple[date, Path] | None = None
+    earlier: list[tuple[date, Path]] = []
     for part in base.glob("date=*"):
         if not part.is_dir():
             continue
@@ -397,27 +430,39 @@ def _prev_trading_day_trusted_rows(root: Path, table: str, day: date) -> int | N
             d = date.fromisoformat(part.name[5:])
         except ValueError:
             continue
-        if d < day and (prev is None or d > prev[0]):
-            prev = (d, part)
-    if prev is None:
+        if d < day:
+            earlier.append((d, part))
+    if not earlier:
         return None
-    return _partition_trusted_rows(prev[1], prev[0])
+    best: int | None = None
+    for _, part in sorted(earlier)[-REVIEW_SNAPSHOT_SAMPLE_LOOKBACK:]:
+        rows = _partition_trusted_rows(part, _partition_day(part))
+        if rows is not None and (best is None or rows > best):
+            best = rows
+    if best is None or best < REVIEW_SNAPSHOT_MIN_SAMPLE_ROWS:
+        return None
+    return best
+
+
+def _partition_day(part: Path) -> date:
+    return date.fromisoformat(part.name[5:])
 
 
 def review_snapshot_exclusions(
     root: Path, issue: IntegrityIssue | None
 ) -> set[str] | None:
-    """复盘输入门控降级判定 (复审 P1-1 收紧版)。
+    """复盘输入门控降级判定 (复审 P1-1 + 二审 P1 收紧版)。
 
     - issue 为 None → 空集合: 分区干净, 无需排除, 正常放行;
-    - snapshot、**恰好一只**可定位 defect symbol、且当日定版行数达到前一
-      交易日可信样本的 REVIEW_SNAPSHOT_MIN_COVERAGE → 该 symbol 集合:
-      复盘排除该票后继续生成;
+    - snapshot、**恰好一只**可定位 defect symbol、且当日定版行数达到可信
+      样本 (最近 ≤5 个更早分区定版行数最大者, 且 ≥样本分母下限) 的
+      REVIEW_SNAPSHOT_MIN_COVERAGE → 该 symbol 集合: 复盘排除该票后继续生成;
     - 其余 (missing/corrupt/invalid、无法定位、多于一只残留、无更早分区
-      可作样本、权威覆盖不足) → None: 调用方必须继续拦死整日复盘。
+      可作样本、样本分母过小、权威覆盖不足) → None: 调用方必须继续拦死
+      整日复盘。
 
-    覆盖阈值依据: snapshot issue 存在时分区 max(quote_ts) < 15:30, 定版行
-    即 authoritative_rows; 前一交易日按「null 或 ≥截止线」口径计定版行。
+    覆盖阈值依据: 当日定版行 = quote_ts=null 权威 + ≥截止线盘后定版
+    (逐票判定, 见 _partition_snapshot_defects); 样本同口径。
     2026-12-16 ~ 12-25 实测日间波动 5223 ~ 5576 (BJ 行是否被晚间补写所致),
     12-25 对 12-24 比率 93.7% — 阈值 0.9 放过该真实案例, 同时拦住
     batch 半覆盖 (如 <50%) 或残缺分区。
@@ -426,9 +471,9 @@ def review_snapshot_exclusions(
         return set()
     if issue.kind != "snapshot" or len(issue.symbols) != 1:
         return None
-    prev_trusted = _prev_trading_day_trusted_rows(Path(root), issue.table, issue.day)
+    prev_trusted = _trusted_sample_rows(Path(root), issue.table, issue.day)
     if not prev_trusted:
-        return None  # 无可信交易日样本 → 不能证明分区完整 → 拦死
+        return None  # 无可信交易日样本或样本分母过小 → 不能证明分区完整 → 拦死
     if (issue.authoritative_rows or 0) < prev_trusted * REVIEW_SNAPSHOT_MIN_COVERAGE:
         return None  # 权威覆盖不足 → 拦死
     return set(issue.symbols)
