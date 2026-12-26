@@ -1,17 +1,20 @@
-"""复盘输入门控降级 (item 691): 单票 snapshot 残留不再拦死整日复盘。
+"""复盘输入门控降级 (item 691, 复审收紧版): 单票 snapshot 残留不再拦死整日复盘。
 
 场景回放: 2026-12-25 688815.SH (羲禾科技上市首日) 当日无权威日线
-(eltdx_rpc 不覆盖新上市票), 分区里只有实时快照行 (quote_ts=15:00:05 <
-CLOSE_CUTOFF 15:30), inspect_daily_partition 报 snapshot → 定时复盘输入
-被拦死, 整日复盘卡缺失。
+(盘后 batch 请求名单源自 instruments 维表, 当日维表源未收录新上市票),
+分区里只有实时快照行 (quote_ts=15:00:05 < CLOSE_CUTOFF 15:30),
+inspect_daily_partition 报 snapshot → 定时复盘输入被拦死, 整日复盘卡缺失。
 
-修复后: 少量可定位的 snapshot 残留降级为「排除该批票 + 继续生成」,
-复盘卡末尾附数据说明; 大面积残留 (停机日) 与其他 issue 仍拦死。
+复审收紧后 (P1-1/P2-2): 仅**恰好一只**可定位残留、且当日定版行数达到
+前一交易日可信样本 (null 或 ≥截止线口径) 的 90% 才降级为「排除该票 +
+继续生成」; 两只及以上、覆盖不足、无可信样本一律拦死。
 """
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date, datetime, time
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -24,8 +27,9 @@ from app.services.data_integrity import (
     review_snapshot_exclusions,
 )
 
-# 与 2026-12-25 案例同构: 周五分区, 次日检查 (今天是历史日之后)。
+# 与 2026-12-25 案例同构: 周五分区, 前一交易日周四, 检查发生在历史日之后。
 DAY = date(2026, 12, 25)
+PREV = date(2026, 12, 24)
 
 
 def _ts_ms(day: date, t: time) -> int:
@@ -54,81 +58,125 @@ def _snap_row(symbol: str, day: date, quote_ts: int) -> dict:
     return row
 
 
-# ── 降级判定 (review_snapshot_exclusions) ────────────────────────────
-
-def test_clean_issue_degrades_to_empty_exclusions():
-    assert review_snapshot_exclusions(None) == set()
-
-
-def test_locatable_few_snapshot_symbols_are_excludable():
-    # authoritative_rows 镜像 2026-12-25 实况: 5224 权威行 + 1 残留票。
-    issue = IntegrityIssue(
-        DAY, "kline_daily", "snapshot", symbols=("688815.SH",), authoritative_rows=5224,
-    )
-    assert review_snapshot_exclusions(issue) == {"688815.SH"}
+def _write_prev_day(root, *, n_auth: int = 10, late_flush: int = 0) -> None:
+    """前一交易日可信样本: n_auth 权威行 + late_flush 盘后定版行 (≥15:30)。"""
+    rows = [_auth_row(f"60000{i}.SH", PREV) for i in range(n_auth)]
+    rows += [_snap_row(f"60090{i}.SH", PREV, _ts_ms(PREV, time(16, 0))) for i in range(late_flush)]
+    _write_rows(root, "kline_daily", PREV, rows)
 
 
-def test_snapshot_issue_without_authoritative_backbone_blocks():
-    # 权威行缺失 (authoritative_rows=0/None) 时即使能定位也不可降级。
+def _write_today(root, *, n_auth: int = 10, snap_symbols: tuple[str, ...] = ("688815.SH",)) -> None:
+    """当日分区: n_auth 权威行 + 指定票的 15:00:05 快照残留行。"""
+    snap_ts = _ts_ms(DAY, time(15, 0, 5))  # 688815.SH 实际 quote_ts 时刻
+    rows = [_auth_row(f"60000{i}.SH", DAY) for i in range(n_auth)]
+    rows += [_snap_row(s, DAY, snap_ts) for s in snap_symbols]
+    _write_rows(root, "kline_daily", DAY, rows)
+
+
+# ── 降级判定 (review_snapshot_exclusions, 新签名 root + issue) ────────
+
+def test_clean_issue_degrades_to_empty_exclusions(tmp_path):
+    assert review_snapshot_exclusions(tmp_path, None) == set()
+
+
+def test_single_locatable_symbol_with_coverage_is_excludable(tmp_path):
+    # 镜像 2026-12-25 实况: 前日可信样本充分 + 当日权威主体 + 单票残留。
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and issue.kind == "snapshot"
+    assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
+
+
+def test_late_flush_prev_day_counts_as_trusted_sample(tmp_path):
+    # 12-24 实测形态: 前日整场为盘后补写 (quote_ts≥15:30), 同样算可信样本。
+    _write_prev_day(tmp_path, n_auth=0, late_flush=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
+
+
+def test_two_snapshot_symbols_block(tmp_path):
+    """复审 P1-1: 恰好一只才降级, 两只即拦死。"""
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH", "688816.SH"))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and len(issue.symbols) == 2
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+@pytest.mark.parametrize("count", [3, 20, 21, 30])
+def test_mixed_partition_with_multiple_residues_blocks(tmp_path, count):
+    """复审 P2-2: 权威主体 + N(3/20/21/30) 只残留 → 一律拦死 (不再有 20 只上限)。"""
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=tuple(f"6001{i:02d}.SH" for i in range(count)))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and len(issue.symbols) == count
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+def test_insufficient_authoritative_coverage_blocks(tmp_path):
+    """复审 P1-1: 单票残留但权威覆盖不足 (10/100 < 90%) → 拦死。"""
+    _write_prev_day(tmp_path, n_auth=100)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and set(issue.symbols) == {"688815.SH"}
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+def test_coverage_at_threshold_still_degrades(tmp_path):
+    """边界: 覆盖率恰为 90% (9/10) 仍降级。"""
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=9, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert review_snapshot_exclusions(tmp_path, issue) == {"688815.SH"}
+
+
+def test_no_prev_partition_blocks(tmp_path):
+    """无可信交易日样本 (首日/孤岛分区) → 不能证明分区完整 → 拦死。"""
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+def test_all_snapshot_partition_still_blocks(tmp_path):
+    """停机日形态 (整分区快照、无权威行) 降级判定必须返回 None。"""
+    _write_prev_day(tmp_path, n_auth=10)
+    snap_ts = _ts_ms(DAY, time(10, 30))
+    rows = [_snap_row(f"60000{i}.SH", DAY, snap_ts) for i in range(5)]
+    _write_rows(tmp_path, "kline_daily", DAY, rows)
+    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
+    assert issue is not None and issue.kind == "snapshot"
+    assert review_snapshot_exclusions(tmp_path, issue) is None
+
+
+def test_direct_issue_without_authoritative_rows_blocks(tmp_path):
+    # 直接构造: authoritative_rows=0/None 时即使单票也不可降级。
+    _write_prev_day(tmp_path, n_auth=10)
     for rows in (0, None):
         issue = IntegrityIssue(
             DAY, "kline_daily", "snapshot", symbols=("688815.SH",), authoritative_rows=rows,
         )
-        assert review_snapshot_exclusions(issue) is None
+        assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
-def test_unlocatable_snapshot_still_blocks():
+def test_unlocatable_snapshot_still_blocks(tmp_path):
     issue = IntegrityIssue(DAY, "kline_daily", "snapshot", symbols=())
-    assert review_snapshot_exclusions(issue) is None
-
-
-def test_mass_snapshot_still_blocks():
-    # 停机日: 全分区都是快照, defect = 全部有成交 symbol → 拦死。
-    symbols = tuple(f"60000{i}.SH" for i in range(30))
-    issue = IntegrityIssue(DAY, "kline_daily", "snapshot", symbols=symbols)
-    assert review_snapshot_exclusions(issue) is None
+    assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
 @pytest.mark.parametrize("kind", ["missing", "corrupt", "invalid", "unconfirmed"])
-def test_non_snapshot_kinds_still_block(kind):
+def test_non_snapshot_kinds_still_block(tmp_path, kind):
     issue = IntegrityIssue(DAY, "kline_daily", kind, symbols=("688815.SH",))
-    assert review_snapshot_exclusions(issue) is None
-
-
-# ── 端到端: inspect_daily_partition 产出的 issue 喂给降级判定 ─────────
-
-def test_single_snapshot_symbol_amid_authoritative_rows(tmp_path):
-    """item 691 场景回放: 分区主体权威 + 单票快照残留 → 排除该票放行。"""
-    snap_ts = _ts_ms(DAY, time(15, 0, 5))  # 688815.SH 实际 quote_ts 时刻
-    rows = [
-        *(_auth_row(f"60000{i}.SH", DAY) for i in range(5)),
-        _snap_row("688815.SH", DAY, snap_ts),
-    ]
-    _write_rows(tmp_path, "kline_daily", DAY, rows)
-
-    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
-    assert issue is not None and issue.kind == "snapshot"
-    assert set(issue.symbols) == {"688815.SH"}
-    assert review_snapshot_exclusions(issue) == {"688815.SH"}
-
-
-def test_all_snapshot_partition_still_blocks(tmp_path):
-    """无权威行兜底的分区 (停机日形态) 降级判定必须返回 None。"""
-    snap_ts = _ts_ms(DAY, time(10, 30))
-    rows = [_snap_row(f"60000{i}.SH", DAY, snap_ts) for i in range(5)]
-    _write_rows(tmp_path, "kline_daily", DAY, rows)
-
-    issue = inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False)
-    assert issue is not None and issue.kind == "snapshot"
-    assert review_snapshot_exclusions(issue) is None
+    assert review_snapshot_exclusions(tmp_path, issue) is None
 
 
 def test_authoritative_row_makes_partition_clean(tmp_path):
     """修复后的分区形态: 快照票改写为 quote_ts=null 权威行 → 无 issue。"""
-    rows = [
-        *(_auth_row(f"60000{i}.SH", DAY) for i in range(5)),
-        _auth_row("688815.SH", DAY),
-    ]
+    _write_today(tmp_path, n_auth=5, snap_symbols=())
+    rows = pl.read_parquet(tmp_path / "kline_daily" / f"date={DAY.isoformat()}" / "part.parquet").to_dicts()
+    rows.append(_auth_row("688815.SH", DAY))
     _write_rows(tmp_path, "kline_daily", DAY, rows)
     assert inspect_daily_partition(tmp_path, "kline_daily", DAY, deep=False) is None
 
@@ -145,7 +193,6 @@ def test_overview_excludes_requested_symbols(tmp_path, monkeypatch):
     monkeypatch.setattr(
         market_overview_builder.ScreenerService, "_load_enriched_for_date", lambda *_: df,
     )
-    from types import SimpleNamespace
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), execute_all=lambda *_: [])
 
     def build(exclude):
@@ -163,10 +210,78 @@ def test_overview_excludes_requested_symbols(tmp_path, monkeypatch):
     assert full["amount"]["total"] == pytest.approx(58e8)
 
 
+# ── 席位/资金节剔除 (复审 P1-2) ───────────────────────────────────────
+
+def test_render_capital_excludes_requested_symbols(tmp_path, monkeypatch):
+    """被排除票不进资金榜/活跃样本: 排名与统计中不可见。"""
+    from app.services import recap_capital
+
+    # 当日资金快照: vendor rank 行 + coverage 行 (symbol 为空须保留)
+    day_rows = [
+        {"kind": "rank", "symbol": "688815.SH", "stock": "N羲禾", "net": 29.08e8,
+         "amount": 55e8, "change": 1.9707, "turnover": 0.757, "source": "牛牛股"},
+        {"kind": "rank", "symbol": "600111.SH", "stock": "盛和资源", "net": 7.61e8,
+         "amount": 20e8, "change": 0.10, "turnover": 0.055, "source": "牛牛股"},
+        {"kind": "coverage_rank", "symbol": None, "stock": None, "net": None,
+         "amount": None, "change": None, "turnover": None, "source": None},
+    ]
+    monkeypatch.setattr(recap_capital, "read_day", lambda root, d: day_rows if d == DAY else [])
+    # enriched 成交额: 被排除票排第一
+    bars = pl.DataFrame({
+        "date": [DAY, DAY], "symbol": ["688815.SH", "600111.SH"], "amount": [55e8, 20e8],
+    })
+    monkeypatch.setattr(recap_capital, "_bars", lambda root, d, cols: bars)
+    monkeypatch.setattr(recap_capital, "_industry_returns", lambda *a, **k: {})
+
+    names = {"688815.SH": "羲禾科技", "600111.SH": "盛和资源"}
+    text = recap_capital.render_capital(
+        tmp_path, DAY, [DAY], {}, set(), names,
+        exclude_symbols=frozenset({"688815.SH"}),
+    )
+    assert "N羲禾" not in text and "688815" not in text
+    assert "盛和资源" in text
+    # coverage 行保留 → 榜面齐缺标记不受过滤影响
+    assert "净流入" in text
+
+
+def test_build_section_passes_exclusion_to_symbols(tmp_path, monkeypatch):
+    """build_section 从追踪标的集合剔除被排除票, 并透传给 render_capital。"""
+    from app.services import recap_seats
+
+    seen: dict = {}
+
+    def fake_public_symbols(data_dir, target):
+        return {"688815.SH", "600111.SH"}
+
+    def fake_render(*args, **kwargs):
+        seen["render_symbols"] = args[3]
+        return "## 游资席位追踪\n\n(fake seats)"
+
+    def fake_capital(root, day, dates, lhbs, symbols, names, exclude_symbols=None):
+        seen["capital_symbols"] = symbols
+        seen["capital_exclude"] = exclude_symbols
+        return ""
+
+    monkeypatch.setattr(recap_seats, "_public_symbols", fake_public_symbols)
+    monkeypatch.setattr(recap_seats, "render", fake_render)
+    monkeypatch.setattr(recap_seats, "render_capital", fake_capital)
+    monkeypatch.setattr(recap_seats, "_local_trading_days", lambda root: [])
+    monkeypatch.setattr(
+        recap_seats.ExtConfigStore, "get", lambda self, cid: SimpleNamespace(pull=None),
+    )
+    monkeypatch.setattr(recap_seats, "_missing_status", lambda config, day: "缺")
+
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_name_map=lambda s: {})
+    recap_seats.build_section(repo, DAY, None, exclude_symbols=frozenset({"688815.SH"}))
+
+    assert seen["render_symbols"] == {"600111.SH"}
+    assert seen["capital_symbols"] == {"600111.SH"}
+    assert seen["capital_exclude"] == frozenset({"688815.SH"})
+
+
 # ── 门控直测: _publish_review_inputs 的降级放行 (周一 15:41 防复发演练) ──
 
 def _degrade_repo(tmp_path, latest_enriched=DAY):
-    from types import SimpleNamespace
     return SimpleNamespace(
         store=SimpleNamespace(data_dir=tmp_path),
         latest_enriched_date=lambda: latest_enriched,
@@ -174,73 +289,117 @@ def _degrade_repo(tmp_path, latest_enriched=DAY):
     )
 
 
-@pytest.mark.asyncio
-async def test_publish_inputs_degrades_single_snapshot_and_publishes(monkeypatch, tmp_path):
-    """复盘门控实弹: 单票快照残留 → 输入照常发布 + 排除清单随行 (不再拦死)。"""
-    from datetime import datetime
-
+async def _publish_and_collect(monkeypatch, tmp_path, *, latest_enriched=DAY, patch_rearm=True):
     from app.jobs import daily_pipeline
 
-    snap_ts = _ts_ms(DAY, time(15, 0, 5))
-    rows = [
-        *(_auth_row(f"60000{i}.SH", DAY) for i in range(5)),
-        _snap_row("688815.SH", DAY, snap_ts),
-    ]
-    _write_rows(tmp_path, "kline_daily", DAY, rows)
-
-    repo = _degrade_repo(tmp_path)
+    repo = _degrade_repo(tmp_path, latest_enriched=latest_enriched)
     inputs = daily_pipeline._ReviewInputs(repo)
     monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
     monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
     monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 25, 15, 45))
-    monkeypatch.setattr(daily_pipeline, "_rearm_scheduled_review_if_due", lambda *a: None)
-
+    if patch_rearm:
+        monkeypatch.setattr(daily_pipeline, "_rearm_scheduled_review_if_due", lambda *a: None)
     daily_pipeline._publish_review_inputs(repo, DAY, require_index=False)
     await asyncio.sleep(0.05)  # call_soon_threadsafe 投递
+    return inputs
 
+
+@pytest.mark.asyncio
+async def test_publish_inputs_degrades_single_snapshot_and_publishes(monkeypatch, tmp_path):
+    """复盘门控实弹: 覆盖充分 + 单票快照残留 → 输入照常发布 + 排除清单随行。"""
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    inputs = await _publish_and_collect(monkeypatch, tmp_path)
     assert inputs.ready.is_set(), "单票 snapshot 残留不应再拦死复盘输入发布"
     assert set(inputs.excluded) == {"688815.SH"}
     assert "缺少权威日K" in inputs.excluded["688815.SH"]
 
 
 @pytest.mark.asyncio
+async def test_publish_inputs_blocks_two_residues(monkeypatch, tmp_path):
+    """复审 P1-1 实弹: 两只残留 → 拦死。"""
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH", "688816.SH"))
+    inputs = await _publish_and_collect(monkeypatch, tmp_path)
+    assert not inputs.ready.is_set()
+
+
+@pytest.mark.asyncio
+async def test_publish_inputs_blocks_insufficient_coverage(monkeypatch, tmp_path):
+    """复审 P1-1 实弹: 单票残留但权威覆盖不足 → 拦死。"""
+    _write_prev_day(tmp_path, n_auth=100)
+    _write_today(tmp_path, n_auth=10, snap_symbols=("688815.SH",))
+    inputs = await _publish_and_collect(monkeypatch, tmp_path)
+    assert not inputs.ready.is_set()
+
+
+@pytest.mark.asyncio
 async def test_publish_inputs_still_blocks_for_whole_snapshot_partition(monkeypatch, tmp_path):
     """停机日形态 (整分区快照、无权威行) 门控必须继续拦死。"""
-    from datetime import datetime
-
-    from app.jobs import daily_pipeline
-
+    _write_prev_day(tmp_path, n_auth=10)
     snap_ts = _ts_ms(DAY, time(10, 30))
     rows = [_snap_row(f"60000{i}.SH", DAY, snap_ts) for i in range(5)]
     _write_rows(tmp_path, "kline_daily", DAY, rows)
-
-    repo = _degrade_repo(tmp_path)
-    inputs = daily_pipeline._ReviewInputs(repo)
-    monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
-    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
-    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 25, 15, 45))
-
-    daily_pipeline._publish_review_inputs(repo, DAY, require_index=False)
-    await asyncio.sleep(0.05)
+    inputs = await _publish_and_collect(monkeypatch, tmp_path)
     assert not inputs.ready.is_set()
 
 
 @pytest.mark.asyncio
 async def test_publish_inputs_still_blocks_when_enriched_lags(monkeypatch, tmp_path):
     """latest_enriched 落后于当日: 与残留无关, 仍拦死 (原行为锁定)。"""
-    from datetime import datetime
+    _write_prev_day(tmp_path, n_auth=10)
+    _write_today(tmp_path, n_auth=10, snap_symbols=())
+    inputs = await _publish_and_collect(
+        monkeypatch, tmp_path, latest_enriched=date(2026, 12, 24),
+    )
+    assert not inputs.ready.is_set()
 
+
+# ── 全链路: _run_scheduled_review 生成 + 归档 (复审 P2-2) ─────────────
+
+@pytest.mark.asyncio
+async def test_scheduled_review_full_chain_applies_exclusions(monkeypatch, tmp_path):
+    """真实调度链: 排除集贯穿 模型流 → 席位/资金节 → 归档正文数据说明。"""
     from app.jobs import daily_pipeline
 
-    rows = [_auth_row(f"60000{i}.SH", DAY) for i in range(5)]
-    _write_rows(tmp_path, "kline_daily", DAY, rows)
+    stream_kwargs: dict = {}
+    seats_kwargs: dict = {}
+    archived: list = []
 
-    repo = _degrade_repo(tmp_path, latest_enriched=date(2026, 12, 24))
-    inputs = daily_pipeline._ReviewInputs(repo)
-    monkeypatch.setattr(daily_pipeline, "_review_inputs", inputs)
-    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
-    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 25, 15, 45))
+    async def fake_stream(repo, quote, depth, as_of, *, exclude_symbols=None):
+        stream_kwargs["exclude_symbols"] = exclude_symbols
+        yield json.dumps({"type": "meta", "as_of": as_of.isoformat(),
+                          "emotion_score": 28, "emotion_label": "冰点", "summary": "s"})
+        yield json.dumps({"type": "delta", "content": "### 1. 定调\n正文。"})
+        yield json.dumps({"type": "done"})
 
-    daily_pipeline._publish_review_inputs(repo, DAY, require_index=False)
-    await asyncio.sleep(0.05)
-    assert not inputs.ready.is_set()
+    def fake_build_section(repo, as_of, previous, exclude_symbols=None):
+        seats_kwargs["exclude_symbols"] = exclude_symbols
+        return "## 游资席位追踪\n\n(fake 席位/资金节)"
+
+    monkeypatch.setattr("app.secrets_store.get_ai_key", lambda: "sk-test")
+    monkeypatch.setattr("app.services.market_recap.recap_market_stream", fake_stream)
+    monkeypatch.setattr("app.services.recap_seats.build_section", fake_build_section)
+    monkeypatch.setattr("app.services.market_recap_reports.list_reports", lambda: [])
+    monkeypatch.setattr(
+        "app.services.market_recap_reports.save_report",
+        lambda d: archived.append(d) or {"id": "r1"},
+    )
+    monkeypatch.setattr(daily_pipeline, "_maybe_push_review", lambda content, meta: None)
+
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    excluded = {"688815.SH": "缺少权威日K（当日仅实时快照行），已排除出复盘统计"}
+    await daily_pipeline._run_scheduled_review(repo, DAY, excluded)
+
+    # 排除集到达模型流与席位/资金节
+    assert stream_kwargs["exclude_symbols"] == frozenset({"688815.SH"})
+    assert seats_kwargs["exclude_symbols"] == frozenset({"688815.SH"})
+    # 归档正文: 正文 + 席位节 + 数据说明 (含剔除范围与公开披露口径区分)
+    assert len(archived) == 1
+    content = archived[0]["content"]
+    assert archived[0]["scheduled"] is True
+    assert "### 1. 定调" in content and "游资席位追踪" in content
+    assert "## 数据说明" in content
+    assert "688815.SH" in content and "缺少权威日K" in content
+    assert "席位、资金、大宗等统计均已剔除" in content
+    assert "交易所公开披露口径" in content

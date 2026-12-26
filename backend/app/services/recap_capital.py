@@ -44,7 +44,10 @@ def activity(root: Path, day: date, *, symbols: set[str] | None = None) -> list[
             .sort(["amount", "symbol"], descending=[True, False]).head(ACTIVITY_LIMIT)["symbol"].to_list())
 
 
-def _industry_returns(root: Path, day: date, prev: date | None) -> dict:
+def _industry_returns(
+    root: Path, day: date, prev: date | None,
+    exclude_symbols: frozenset[str] | set[str] | None = None,
+) -> dict:
     path = root / "ext_data" / "ext_hy_ths" / "part.parquet"
     if prev is None or not path.is_file() or datetime.fromtimestamp(path.stat().st_mtime, CN_TZ).date() > day:
         return {}
@@ -57,6 +60,9 @@ def _industry_returns(root: Path, day: date, prev: date | None) -> dict:
     returns = left.join(right, on="symbol", how="inner", suffix="_previous").filter(
         pl.col("close").is_finite() & pl.col("close_previous").is_finite() & (pl.col("close_previous") > 0),
     )
+    if exclude_symbols:
+        # item 691 复审 P1-2: 被排除票当日行情不可信, 不进行业同业中位数样本。
+        returns = returns.filter(~pl.col("symbol").is_in(sorted(exclude_symbols)))
     cohorts = defaultdict(list)
     for row in returns.iter_rows(named=True):
         if sector := memberships.get(row["symbol"]):
@@ -142,7 +148,10 @@ def _outflow_streak(dates, daily, code):
     return streak
 
 
-def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols: set[str], names: dict) -> str:
+def render_capital(
+    root: Path, day: date, dates: list[date], lhbs: dict, symbols: set[str], names: dict,
+    exclude_symbols: frozenset[str] | set[str] | None = None,
+) -> str:
     dates = sorted(d for d in dates if d <= day)
     if not dates or dates[-1] != day:
         return ""
@@ -150,6 +159,11 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
     if not any(books.values()):
         return f"### 热门股资金与大宗\n{day} 本地暂无资金与大宗快照，1/3/5日待更新。"
     rows = books[day]
+    if exclude_symbols:
+        # item 691 复审 P1-2: 被复盘降级排除的票不进当日资金榜/观察/大宗;
+        # coverage_* 行 (symbol 为空) 保留, 不影响榜面齐缺标记。
+        rows = [r for r in rows if r.get("symbol") not in exclude_symbols]
+        books[day] = rows
     daily = {d: flow_map(items) for d, items in books.items()}
     cutoff = day.isoformat()
     history = {
@@ -165,6 +179,8 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
     cur = daily[day]
     prev = dates[-2] if len(dates) > 1 else None
     active = activity(root, day)
+    if exclude_symbols and active:
+        active = [s for s in active if s not in exclude_symbols]
     public = {r["symbol"] for r in rows if r["kind"] == "rank"} | set(active)
     ranked = [cur[c] for c in public & cur.keys()]
     buys = sorted((r for r in ranked if r["net"] > 0), key=lambda r: (-r["net"], r["symbol"]))
@@ -195,7 +211,7 @@ def render_capital(root: Path, day: date, dates: list[date], lhbs: dict, symbols
         if any(r["symbol"] not in disclosed and r not in fresh for r in candidates):
             lines.append("部分热门股的交易所近3日榜单未齐，未判定是否上榜。")
         if fresh:
-            industries = _industry_returns(root, day, prev)
+            industries = _industry_returns(root, day, prev, exclude_symbols)
             inflows = [row for row in fresh if row["net"] > 0][:3]
             outflows = [row for row in fresh if row["net"] < 0][:2]
             for row in inflows + outflows:

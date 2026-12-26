@@ -1213,9 +1213,10 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
             return
         excluded: dict[str, str] = {}
         if stock_issue is not None:
-            # item 691: 少量可定位的 snapshot 残留 (如新上市票当日无权威日线)
-            # 降级为「排除该批票 + 继续生成」; 大面积残留/其他 issue 仍拦死。
-            degrade = review_snapshot_exclusions(stock_issue)
+            # item 691 (复审收紧): 仅当恰好一只可定位 snapshot 残留、且分区
+            # 定版行数达到前一交易日可信样本的覆盖阈值时, 降级为「排除该票
+            # + 继续生成」; 多于一只/覆盖不足/其他 issue 一律拦死。
+            degrade = review_snapshot_exclusions(root, stock_issue)
             if degrade is None:
                 logger.warning(
                     "scheduled review inputs unavailable: stock as_of=%s (latest_enriched=%s, issue=%s, symbols=%d)",
@@ -1344,7 +1345,10 @@ async def _run_scheduled_review(
                              if (r.get("as_of") or "") < as_of.isoformat()), None)
             try:
                 section = await asyncio.wait_for(
-                    asyncio.to_thread(recap_seats.build_section, repo, as_of, previous), 2,
+                    asyncio.to_thread(
+                        recap_seats.build_section, repo, as_of, previous,
+                        exclude_symbols=frozenset(excluded or ()),
+                    ), 2,
                 )
             except TimeoutError:
                 section = f"{recap_seats.HEADING}\n\n本地席位追踪读取超时，明细见 TSP 扩展数据。"
@@ -1355,12 +1359,20 @@ async def _run_scheduled_review(
                 quote_service.push_review_event(json.dumps(
                     {"type": "delta", "content": addition}, ensure_ascii=False))
 
-        # item 691: 被降级排除的票在归档正文末尾逐票注明, 不静默消失。
+        # item 691 (复审 P1-2): 被降级排除的票在归档正文末尾逐票注明剔除范围,
+        # 不静默消失; 龙虎榜摘要属交易所公开披露口径, 明确区分。
         if excluded:
             note_lines = "\n".join(
-                f"- {symbol}：{reason}" for symbol, reason in sorted(excluded.items())
+                f"- {symbol}：{reason}；当日涨跌家数/成交/连板梯队与席位、资金、"
+                "大宗等统计均已剔除"
+                for symbol, reason in sorted(excluded.items())
             )
-            note = f"\n\n## 数据说明\n\n以下标的当日缺少权威日K，已排除出本复盘统计：\n\n{note_lines}\n"
+            note = (
+                "\n\n## 数据说明\n\n"
+                "以下标的当日缺少权威日K，已排除出本复盘统计（含席位/资金附节）：\n\n"
+                f"{note_lines}\n"
+                "（正文龙虎榜摘要为交易所公开披露口径，如涉及上述标的仍按原始披露呈现。）\n"
+            )
             content += note
             if quote_service:
                 quote_service.push_review_event(json.dumps(

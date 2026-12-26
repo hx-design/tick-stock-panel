@@ -347,39 +347,91 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
     return None
 
 
-# ── 复盘输入门控降级 (item 691) ──────────────────────────────────────
-# 2026-12-25 (688815.SH 羲禾科技上市首日): eltdx_rpc 权威日线源当日不覆盖
-# 新上市票, 分区里该票只有实时快照行 → inspect_daily_partition 报 snapshot,
-# 定时复盘输入被拦死, 整日复盘卡缺失。分区主体已有权威行时, 少量可定位的
-# snapshot 残留应降级为「排除该批票 + 继续生成」, 而不是拦死整日复盘。
-REVIEW_SNAPSHOT_DEGRADE_MAX = 20
+# ── 复盘输入门控降级 (item 691, 复审后收紧) ─────────────────────────
+# 2026-12-25 (688815.SH 羲禾科技上市首日): 盘后 batch 请求名单源自 instruments
+# 维表, 当日维表源未收录新上市票 → 该票只有实时快照行 → inspect_daily_partition
+# 报 snapshot, 定时复盘输入被拦死, 整日复盘卡缺失。
+# 降级条件 (复审 P1-1 收紧): 只接受**恰好一只**可定位残留, 且分区定稿行数
+# 达到前一交易日可信样本的 REVIEW_SNAPSHOT_MIN_COVERAGE, 否则一律拦死。
+REVIEW_SNAPSHOT_MIN_COVERAGE = 0.9
 
 
-def review_snapshot_exclusions(issue: IntegrityIssue | None) -> set[str] | None:
-    """复盘输入门控降级判定。
+def _partition_trusted_rows(part: Path, day: date) -> int | None:
+    """分区内视为定版的行数: quote_ts=null (权威 batch) 或 ≥ 当日收盘截止线。
+
+    读失败 → None (无可信样本)。12-24 实测: 盘后管道失败当日, 整场行由
+    20:14 服务启动补写 (quote_ts ≥ 15:30), 依既有判据同样算定版 —
+    因此前一交易日样本必须按「null 或 ≥截止线」口径, 只数 null 会把
+    这类健康日误当零覆盖。
+    """
+    cutoff_ms = int(datetime.combine(day, CLOSE_CUTOFF, tzinfo=CN_TZ).timestamp() * 1000)
+    rows = 0
+    for path in sorted(part.glob("*.parquet")):
+        try:
+            schema = pl.scan_parquet(path, glob=False).collect_schema()
+            if "quote_ts" not in schema:
+                import pyarrow.parquet as pq
+
+                rows += pq.read_metadata(path).num_rows
+                continue
+            rows += (
+                pl.scan_parquet(path, glob=False)
+                .select((pl.col("quote_ts").is_null() | (pl.col("quote_ts") >= cutoff_ms)).sum())
+                .collect().item()
+            )
+        except Exception:  # noqa: BLE001 — 样本读失败视为无可信样本
+            return None
+    return rows
+
+
+def _prev_trading_day_trusted_rows(root: Path, table: str, day: date) -> int | None:
+    """同表最近一个更早分区的定版行数 (可信交易日样本); 无更早分区 → None。"""
+    base = Path(root) / table
+    if not base.is_dir():
+        return None
+    prev: tuple[date, Path] | None = None
+    for part in base.glob("date=*"):
+        if not part.is_dir():
+            continue
+        try:
+            d = date.fromisoformat(part.name[5:])
+        except ValueError:
+            continue
+        if d < day and (prev is None or d > prev[0]):
+            prev = (d, part)
+    if prev is None:
+        return None
+    return _partition_trusted_rows(prev[1], prev[0])
+
+
+def review_snapshot_exclusions(
+    root: Path, issue: IntegrityIssue | None
+) -> set[str] | None:
+    """复盘输入门控降级判定 (复审 P1-1 收紧版)。
 
     - issue 为 None → 空集合: 分区干净, 无需排除, 正常放行;
-    - snapshot 且能定位 defect symbols、数量 ≤ REVIEW_SNAPSHOT_DEGRADE_MAX、
-      且分区已有权威行兜底 (authoritative_rows > 0) → 该 symbol 集合:
-      复盘排除该批票后继续生成;
-    - 其余 (missing/corrupt/invalid、无法定位的 snapshot、整分区仍是快照的
-      停机形态、残留多到意味着分区主体未定稿) → None: 调用方必须继续拦死
-      整日复盘。
+    - snapshot、**恰好一只**可定位 defect symbol、且当日定版行数达到前一
+      交易日可信样本的 REVIEW_SNAPSHOT_MIN_COVERAGE → 该 symbol 集合:
+      复盘排除该票后继续生成;
+    - 其余 (missing/corrupt/invalid、无法定位、多于一只残留、无更早分区
+      可作样本、权威覆盖不足) → None: 调用方必须继续拦死整日复盘。
 
-    阈值依据: 停机日/盘后 batch 未覆盖的分区, defect 是全部有成交 symbol
-    (数百以上) 且权威行为 0; batch 已定稿的正常分区, 残留只会是个别源
-    未覆盖的票 (如 2026-12-25 新上市的 688815.SH)。
+    覆盖阈值依据: snapshot issue 存在时分区 max(quote_ts) < 15:30, 定版行
+    即 authoritative_rows; 前一交易日按「null 或 ≥截止线」口径计定版行。
+    2026-12-16 ~ 12-25 实测日间波动 5223 ~ 5576 (BJ 行是否被晚间补写所致),
+    12-25 对 12-24 比率 93.7% — 阈值 0.9 放过该真实案例, 同时拦住
+    batch 半覆盖 (如 <50%) 或残缺分区。
     """
     if issue is None:
         return set()
-    if (
-        issue.kind == "snapshot"
-        and issue.symbols
-        and len(issue.symbols) <= REVIEW_SNAPSHOT_DEGRADE_MAX
-        and (issue.authoritative_rows or 0) > 0
-    ):
-        return set(issue.symbols)
-    return None
+    if issue.kind != "snapshot" or len(issue.symbols) != 1:
+        return None
+    prev_trusted = _prev_trading_day_trusted_rows(Path(root), issue.table, issue.day)
+    if not prev_trusted:
+        return None  # 无可信交易日样本 → 不能证明分区完整 → 拦死
+    if (issue.authoritative_rows or 0) < prev_trusted * REVIEW_SNAPSHOT_MIN_COVERAGE:
+        return None  # 权威覆盖不足 → 拦死
+    return set(issue.symbols)
 
 
 def _candidate_days(today: date, lookback_days: int) -> list[date]:

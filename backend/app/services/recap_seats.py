@@ -53,14 +53,23 @@ def _missing_status(config, target: date) -> str:
     return "待更新（本地暂无当日有效快照）"
 
 
-def build_section(repo, target: date, last_archive: str | None = None) -> str:
-    """Read only local data after model generation. Return text for archive and delivery."""
+def build_section(
+    repo, target: date, last_archive: str | None = None,
+    exclude_symbols: frozenset[str] | set[str] | None = None,
+) -> str:
+    """Read only local data after model generation. Return text for archive and delivery.
+
+    exclude_symbols (item 691 复审 P1-2): 当日缺权威日K被复盘降级排除的票。
+    从追踪标的集合与资金节排名/行业样本中剔除, 保证与主总览口径一致。
+    """
     try:
         data_dir = repo.store.data_dir
         config = ExtConfigStore(data_dir).get(CONFIG_ID)
         if config is None:
             return ""
         symbols = _public_symbols(data_dir, target)
+        if exclude_symbols:
+            symbols = symbols - set(exclude_symbols)
         days = sorted({target, *(d for d in _local_trading_days(data_dir) if d <= target)})[-15:]
         paths = {day: path for day in days if (path := partition_path(data_dir, day)).is_file()}
         rows = {
@@ -76,7 +85,8 @@ def build_section(repo, target: date, last_archive: str | None = None) -> str:
         names = repo.get_name_map(sorted(symbols))
         section = render(target, days, rows, symbols, names, _missing_status(config, target), recovered)
         try:
-            funds = render_capital(data_dir, target, days, rows, symbols, names)
+            funds = render_capital(data_dir, target, days, rows, symbols, names,
+                                   exclude_symbols=exclude_symbols)
         except Exception as error:  # noqa: BLE001 — funds failures must not suppress the seat section
             logger.warning("复盘资金与大宗读取失败 (%s)", type(error).__name__)
             funds = "### 热门股资金与大宗\n本地资金与大宗读取失败。"
