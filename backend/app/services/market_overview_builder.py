@@ -415,6 +415,7 @@ def build_market_overview(
     as_of: date | None = None,
     *,
     live_indices: bool = False,
+    exclude_symbols: frozenset[str] | set[str] | None = None,
 ) -> dict:
     """装配市场总览(与原 overview._build_overview 行为一致)。
 
@@ -423,6 +424,8 @@ def build_market_overview(
         quote_service: QuoteService(可选;实时指数行情来源)。
         depth_service: DepthService(可选;五档封板修正)。
         as_of: 指定日期,None 则取最新有数据日。
+        exclude_symbols: 从统计中排除的 symbol 集合 (item 691: 当日缺权威
+            日K的快照残留票, 复盘降级放行时剔除, 避免未定稿数据污染聚合)。
     """
     svc = ScreenerService(repo)
     # 调用方未指定日期时视为"最新"请求: 指数行情走实时缓存 (quote_service),
@@ -466,6 +469,10 @@ def build_market_overview(
         ]
         df = df.select([c for c in cols if c in df.columns])
         rows = df.to_dicts()
+
+    # item 691: 缺权威日K的快照残留票从当日统计剔除 (涨跌家数/成交额/梯队等聚合)。
+    if exclude_symbols and rows:
+        rows = [r for r in rows if r.get("symbol") not in exclude_symbols]
 
     # 过滤真停牌（volume=0 且 change_pct=0），保留有涨跌幅的浮点误差股以对齐同花顺口径
     if rows and "volume" in rows[0]:

@@ -26,7 +26,7 @@ async def test_cron_waits_for_same_day_input_publication(monkeypatch):
                         lambda: {"enabled": True, "hour": 15, "minute": 40})
     generated = []
 
-    async def generate(repo_arg, day):
+    async def generate(repo_arg, day, excluded=None):
         generated.append((repo_arg, day))
 
     monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
@@ -66,7 +66,7 @@ async def test_late_inputs_rearm_review_after_cron_gave_up(monkeypatch):
                         lambda: {"enabled": True, "hour": 15, "minute": 40})
     generated = []
 
-    async def generate(repo_arg, day):
+    async def generate(repo_arg, day, excluded=None):
         generated.append((repo_arg, day))
 
     monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
@@ -119,7 +119,7 @@ async def test_waiting_cron_and_late_publish_generate_only_once(monkeypatch):
                         lambda: {"enabled": True, "hour": 15, "minute": 40})
     generated = []
 
-    async def generate(repo_arg, day):
+    async def generate(repo_arg, day, excluded=None):
         generated.append((repo_arg, day))
 
     monkeypatch.setattr(daily_pipeline, "_run_scheduled_review", generate)
@@ -139,7 +139,7 @@ async def test_waiting_cron_and_late_publish_generate_only_once(monkeypatch):
 async def test_stream_retry_never_archives_truncated_or_wrong_day_content(monkeypatch):
     attempts = []
 
-    async def stream(repo, quote, depth, day):
+    async def stream(repo, quote, depth, day, exclude_symbols=None):
         attempts.append(day)
         n = len(attempts)
         yield json.dumps({"type": "meta", "as_of": str(PREVIOUS if n == 2 else day)})

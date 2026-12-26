@@ -68,6 +68,9 @@ class IntegrityIssue:
     symbols: tuple[str, ...] = ()
     reason: str = ""
     files: tuple[str, ...] = ()
+    # snapshot issue 附带: 分区内 quote_ts=null 的权威行数 (item 691 降级判定用;
+    # 0 = 分区整体仍是快照, 复盘门控不可降级)。其余 kind 不填 (None)。
+    authoritative_rows: int | None = None
 
 
 def active_daily_tables() -> tuple[str, ...]:
@@ -208,21 +211,24 @@ def _is_snapshot(day: date, quote_ts_ms: int | None) -> bool:
 
 def _partition_snapshot_defects(
     day: date, part_dir: Path, quote_ts_max_ms: int | None
-) -> set[str] | None:
-    """分区级快照判定 → 缺陷 symbol 集合 (issue #514: 判坏下沉到 symbol 级)。
+) -> tuple[set[str] | None, int]:
+    """分区级快照判定 → (缺陷 symbol 集合, 权威行数) (issue #514: 判坏下沉到 symbol 级)。
 
     batch 行用 null quote_ts 标识权威历史。实时轮询曾把停牌股票的 09:15、
     零成交记录写入分区; 后续 batch 会过滤停牌日, merge-upsert 因而留下这些
     孤立行。旧逻辑「任一行有成交即判坏整分区」会让 4 行残留触发全市场重拉。
 
-    返回语义:
+    defects 返回语义:
     - None      : 无法判定但按坏处理 (volume/amount 列缺失 / 读失败 / 无 symbol
                   列却有成交残留) — 保守 fail-closed, 修复回退全市场;
     - 空集合    : 分区干净 (残留 symbol 均已有权威行, 或仅零成交残留且权威行占多数);
     - 非空集合  : 恰好这些 symbol 在窗口内写了有成交实时行且无权威行 → 只修它们。
+
+    authoritative_rows: 分区内 quote_ts=null 的行数。0 = 整分区尚无盘后权威行
+    (停机日形态), 复盘门控不可降级放行 (item 691)。
     """
     if not _is_snapshot(day, quote_ts_max_ms):
-        return set()
+        return set(), 0
 
     start_ms = int(datetime.combine(day, dt_time.min, tzinfo=CN_TZ).timestamp() * 1000)
     cutoff_ms = int(datetime.combine(day, CLOSE_CUTOFF, tzinfo=CN_TZ).timestamp() * 1000)
@@ -265,7 +271,7 @@ def _partition_snapshot_defects(
                 name for name in ("volume", "amount") if name in suspicious.columns
             ]
             if not activity_columns:
-                return None
+                return None, authoritative_rows
             if has_symbol:
                 bj_mask = (
                     pl.col("symbol").cast(pl.Utf8, strict=False).str.ends_with(".BJ").fill_null(False)
@@ -294,10 +300,10 @@ def _partition_snapshot_defects(
                         bj_post.filter(active_expr)["symbol"].drop_nulls().to_list()
                     )
             elif active.height > 0:
-                return None  # 无 symbol 列却存在成交残留, 无法定位 → 整分区保守判坏
+                return None, authoritative_rows  # 无 symbol 列却存在成交残留, 无法定位 → 整分区保守判坏
         except Exception as e:
             logger.debug("snapshot residue scan skipped %s: %s", path, e)
-            return None
+            return None, authoritative_rows
 
     if authoritative_rows == 0:
         # 整分区尚无盘后权威行 → 仍按未完成盘后同步 fail-closed 判坏
@@ -307,17 +313,17 @@ def _partition_snapshot_defects(
 
     if active_symbols:
         # 有成交残留: 只把「无权威行」的 symbol 记为缺陷; 两行兼有 = 无害滞后残留。
-        return active_symbols - authoritative_symbols
+        return active_symbols - authoritative_symbols, authoritative_rows
     # 零成交残留: 沿用旧比例兜底 (权威行不占多数 → 整分区仍判坏, 现有行为锁定)。
     if suspicious_rows > 0 and authoritative_rows <= suspicious_rows:
         defects = suspicious_symbols - authoritative_symbols
-        return defects or None  # 定位不到 symbol (如无 symbol 列) → 按未知处理
-    return set()
+        return (defects or None), authoritative_rows  # 定位不到 symbol → 按未知处理
+    return set(), authoritative_rows
 
 
 def _partition_is_snapshot(day: date, part_dir: Path, quote_ts_max_ms: int | None) -> bool:
     """整个分区是否仍是盘中快照 (旧布尔口径, 供既有调用方; 内部走 symbol 级判据)。"""
-    defects = _partition_snapshot_defects(day, part_dir, quote_ts_max_ms)
+    defects, _ = _partition_snapshot_defects(day, part_dir, quote_ts_max_ms)
     return defects is None or bool(defects)
 
 
@@ -331,9 +337,48 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
     if problem:
         kind, reason, files, symbols = problem
         return IntegrityIssue(day, table, kind, symbols=symbols, reason=reason, files=files)
-    defects = _partition_snapshot_defects(day, part, _quote_ts_max_ms(part))
+    defects, authoritative_rows = _partition_snapshot_defects(day, part, _quote_ts_max_ms(part))
     if defects is None or defects:
-        return IntegrityIssue(day, table, "snapshot", symbols=tuple(sorted(defects)) if defects else ())
+        return IntegrityIssue(
+            day, table, "snapshot",
+            symbols=tuple(sorted(defects)) if defects else (),
+            authoritative_rows=authoritative_rows,
+        )
+    return None
+
+
+# ── 复盘输入门控降级 (item 691) ──────────────────────────────────────
+# 2026-12-25 (688815.SH 羲禾科技上市首日): eltdx_rpc 权威日线源当日不覆盖
+# 新上市票, 分区里该票只有实时快照行 → inspect_daily_partition 报 snapshot,
+# 定时复盘输入被拦死, 整日复盘卡缺失。分区主体已有权威行时, 少量可定位的
+# snapshot 残留应降级为「排除该批票 + 继续生成」, 而不是拦死整日复盘。
+REVIEW_SNAPSHOT_DEGRADE_MAX = 20
+
+
+def review_snapshot_exclusions(issue: IntegrityIssue | None) -> set[str] | None:
+    """复盘输入门控降级判定。
+
+    - issue 为 None → 空集合: 分区干净, 无需排除, 正常放行;
+    - snapshot 且能定位 defect symbols、数量 ≤ REVIEW_SNAPSHOT_DEGRADE_MAX、
+      且分区已有权威行兜底 (authoritative_rows > 0) → 该 symbol 集合:
+      复盘排除该批票后继续生成;
+    - 其余 (missing/corrupt/invalid、无法定位的 snapshot、整分区仍是快照的
+      停机形态、残留多到意味着分区主体未定稿) → None: 调用方必须继续拦死
+      整日复盘。
+
+    阈值依据: 停机日/盘后 batch 未覆盖的分区, defect 是全部有成交 symbol
+    (数百以上) 且权威行为 0; batch 已定稿的正常分区, 残留只会是个别源
+    未覆盖的票 (如 2026-12-25 新上市的 688815.SH)。
+    """
+    if issue is None:
+        return set()
+    if (
+        issue.kind == "snapshot"
+        and issue.symbols
+        and len(issue.symbols) <= REVIEW_SNAPSHOT_DEGRADE_MAX
+        and (issue.authoritative_rows or 0) > 0
+    ):
+        return set(issue.symbols)
     return None
 
 

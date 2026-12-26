@@ -374,7 +374,7 @@ async def test_scheduled_minute_allows_review_and_refresh(capacity, monkeypatch,
         after_minute.append(True)
         return {}
 
-    async def generate(repo_arg, as_of):
+    async def generate(repo_arg, as_of, excluded=None):
         assert repo_arg is repo and as_of == day
         snapshot, snapshot_day = await asyncio.to_thread(quote.get_enriched_today)
         assert snapshot.equals(result) and snapshot_day == day

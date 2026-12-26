@@ -283,11 +283,16 @@ def _build_previous_block(overview: dict, previous: dict | None) -> str:
     )
 
 
-def _recap_overviews(repo, quote_service, depth_service, as_of):
+def _recap_overviews(repo, quote_service, depth_service, as_of, exclude_symbols=None):
     day = as_of or ScreenerService(repo).latest_date()
     if day is None:
         return {}, None
-    overview = build_market_overview(repo, quote_service, depth_service, day, live_indices=as_of is None)
+    # exclude_symbols (item 691): 当日缺权威日K的快照残留票, 不进复盘统计;
+    # 前日对比视图不排除 (残留只影响当日)。
+    overview = build_market_overview(
+        repo, quote_service, depth_service, day,
+        live_indices=as_of is None, exclude_symbols=exclude_symbols,
+    )
     if not (overview.get("breadth") or {}).get("total"):
         return {}, None
     try:
@@ -346,6 +351,7 @@ async def recap_market_stream(
     as_of: date | None = None,
     focus: str = "",
     news: list[dict] | None = None,
+    exclude_symbols: frozenset[str] | set[str] | None = None,
 ) -> AsyncIterator[str]:
     """流式大盘复盘:yield 出每个 NDJSON 事件。
 
@@ -355,10 +361,12 @@ async def recap_market_stream(
         as_of: 复盘日期,None 取最新有数据日。
         focus: 用户追加的复盘关注点。
         news: 预检索的新闻列表(P1 不传,留 None 走降级说明;P3 由 news_search 注入)。
+        exclude_symbols: 复盘统计要排除的 symbol 集合 (item 691: 当日缺权威
+            日K的快照残留票, 定时复盘降级放行时由 daily_pipeline 传入)。
     """
     # 1. 装配市场总览
     overview, previous = await asyncio.to_thread(
-        _recap_overviews, repo, quote_service, depth_service, as_of,
+        _recap_overviews, repo, quote_service, depth_service, as_of, exclude_symbols,
     )
     as_of_str = overview.get("as_of")
 

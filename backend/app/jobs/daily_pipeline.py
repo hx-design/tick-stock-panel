@@ -1156,9 +1156,13 @@ class _ReviewInputs:
         self.ready = asyncio.Event()
         self.day: date | None = None
         self.claimed: date | None = None
+        # 当次发布的降级排除清单 (symbol → 原因): 少量 snapshot 残留票被排除
+        # 出复盘统计, 复盘卡末尾的数据说明节会逐票注明 (item 691)。
+        self.excluded: dict[str, str] = {}
 
-    def publish(self, day: date) -> None:
+    def publish(self, day: date, excluded: dict[str, str] | None = None) -> None:
         self.day = day
+        self.excluded = dict(excluded or {})
         self.ready.set()
 
     def claim(self, day: date) -> bool:
@@ -1185,7 +1189,11 @@ _review_rearm_tasks: set[asyncio.Task] = set()
 
 
 def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
-    from app.services.data_integrity import CLOSE_CUTOFF, inspect_daily_partition
+    from app.services.data_integrity import (
+        CLOSE_CUTOFF,
+        inspect_daily_partition,
+        review_snapshot_exclusions,
+    )
 
     inputs = _review_inputs
     if inputs is None or inputs.repo is not repo or day != cn_today() or cn_now().time() < CLOSE_CUTOFF:
@@ -1194,7 +1202,7 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
         root = repo.store.data_dir
         latest_enriched = repo.latest_enriched_date()
         stock_issue = inspect_daily_partition(root, "kline_daily", day, deep=False)
-        if latest_enriched != day or stock_issue is not None:
+        if latest_enriched != day:
             logger.warning(
                 "scheduled review inputs unavailable: stock as_of=%s (latest_enriched=%s, issue=%s, symbols=%d)",
                 day,
@@ -1203,6 +1211,30 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
                 len(stock_issue.symbols) if stock_issue else 0,
             )
             return
+        excluded: dict[str, str] = {}
+        if stock_issue is not None:
+            # item 691: 少量可定位的 snapshot 残留 (如新上市票当日无权威日线)
+            # 降级为「排除该批票 + 继续生成」; 大面积残留/其他 issue 仍拦死。
+            degrade = review_snapshot_exclusions(stock_issue)
+            if degrade is None:
+                logger.warning(
+                    "scheduled review inputs unavailable: stock as_of=%s (latest_enriched=%s, issue=%s, symbols=%d)",
+                    day,
+                    latest_enriched,
+                    stock_issue.kind,
+                    len(stock_issue.symbols),
+                )
+                return
+            excluded = {
+                symbol: "缺少权威日K（当日仅实时快照行），已排除出复盘统计"
+                for symbol in sorted(degrade)
+            }
+            logger.warning(
+                "scheduled review inputs degraded: as_of=%s, excluding %d snapshot-only symbol(s): %s",
+                day,
+                len(excluded),
+                ",".join(excluded),
+            )
         if require_index:
             issue = inspect_daily_partition(root, "kline_index_daily", day, deep=False)
             # 某些日K源只提供股票。指数缺分区时复盘明示缺项，已有盘中快照则不能当定稿。
@@ -1211,7 +1243,7 @@ def _publish_review_inputs(repo, day: date, *, require_index: bool) -> None:
                 return
         # 旧缓存可能与新 parquet 同日。让复盘按新分区重建，避免在管道线程内等待。
         repo.invalidate_enriched_asset("stock")
-        inputs.loop.call_soon_threadsafe(inputs.publish, day)
+        inputs.loop.call_soon_threadsafe(inputs.publish, day, excluded)
         # 输入晚到（管道失败后的当日重试 / 手动补跑）时补触发当日定时复盘：
         # 到点任务若已超时跳过，这里让归档仍能生成。
         inputs.loop.call_soon_threadsafe(_rearm_scheduled_review_if_due, repo, day)
@@ -1236,7 +1268,7 @@ def _rearm_scheduled_review_if_due(repo, day: date) -> None:
     if not inputs.claim(day):
         return  # 到点任务或更早的补跑已认领
     logger.info("scheduled review re-armed by late inputs: as_of=%s", day)
-    task = asyncio.ensure_future(_run_scheduled_review(repo, day))
+    task = asyncio.ensure_future(_run_scheduled_review(repo, day, inputs.excluded))
     _review_rearm_tasks.add(task)
     task.add_done_callback(_review_rearm_tasks.discard)
 
@@ -1254,10 +1286,12 @@ async def _scheduled_review_at(repo) -> None:
     schedule = _prefs.get_review_schedule()
     if not schedule["enabled"] or cn_now().time() < time(schedule["hour"], schedule["minute"]):
         return
-    await _run_scheduled_review(repo, day)
+    await _run_scheduled_review(repo, day, inputs.excluded)
 
 
-async def _run_scheduled_review(repo, as_of: date) -> None:
+async def _run_scheduled_review(
+    repo, as_of: date, excluded: dict[str, str] | None = None,
+) -> None:
     """定时复盘 job: 流式生成复盘 → 实时推 SSE(开着页面可见) → 落盘归档 → 推飞书。
 
     与手动「生成复盘」体验一致: 流式事件经 quote_service.push_review_event →
@@ -1265,6 +1299,9 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
     即可看到报告边生成边显示, 切走再回来也能看到生成中/已生成。
     LLM 偶发断流(peer closed connection)时自动重试最多 2 次。
     任何异常都吞掉只记日志, 绝不影响调度器主循环。
+
+    excluded (item 691): 当日被降级排除的票 (symbol → 原因)。生成时这些票不进
+    复盘统计, 归档正文末尾附「数据说明」节逐票注明。
     """
     import json
 
@@ -1286,7 +1323,10 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
         quote_service = getattr(app_state, "quote_service", None) if app_state else None
         depth_service = getattr(app_state, "depth_service", None) if app_state else None
 
-        content, meta = await _stream_review_with_retry(repo, quote_service, depth_service, as_of)
+        content, meta = await _stream_review_with_retry(
+            repo, quote_service, depth_service, as_of,
+            exclude_symbols=frozenset(excluded or {}),
+        )
         if not content:
             logger.warning("scheduled review produced no content (meta=%s)", meta)
             # 通知前端进入 error 态(若有页面在听)
@@ -1314,6 +1354,17 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
             if quote_service:
                 quote_service.push_review_event(json.dumps(
                     {"type": "delta", "content": addition}, ensure_ascii=False))
+
+        # item 691: 被降级排除的票在归档正文末尾逐票注明, 不静默消失。
+        if excluded:
+            note_lines = "\n".join(
+                f"- {symbol}：{reason}" for symbol, reason in sorted(excluded.items())
+            )
+            note = f"\n\n## 数据说明\n\n以下标的当日缺少权威日K，已排除出本复盘统计：\n\n{note_lines}\n"
+            content += note
+            if quote_service:
+                quote_service.push_review_event(json.dumps(
+                    {"type": "delta", "content": note}, ensure_ascii=False))
 
         # 自动任务标记用于防止调度改点后重复归档和推送。
         market_recap_reports.save_report({
@@ -1352,8 +1403,14 @@ async def _run_scheduled_review(repo, as_of: date) -> None:
             pass
 
 
-async def _stream_review_with_retry(repo, quote_service, depth_service, as_of: date) -> tuple[str, dict]:
+async def _stream_review_with_retry(
+    repo, quote_service, depth_service, as_of: date,
+    exclude_symbols: frozenset[str] | None = None,
+) -> tuple[str, dict]:
     """流式生成复盘并推送进度。LLM 断流时最多重试 2 次。
+
+    exclude_symbols (item 691): 复盘统计要排除的 symbol 集合 (缺权威日K的
+    快照残留票), 透传给 recap_market_stream。
 
     返回 (content, meta)。重试时推一个 retry 事件让前端清空已累积内容重新开始。
     成功（当日 meta 和完整正文）或耗尽重试后返回。归档成功后由调用方推送 done。
@@ -1369,7 +1426,10 @@ async def _stream_review_with_retry(repo, quote_service, depth_service, as_of: d
         content_parts: list[str] = []
         last_meta = {}
         try:
-            async for evt_json in recap_market_stream(repo, quote_service, depth_service, as_of):
+            async for evt_json in recap_market_stream(
+                repo, quote_service, depth_service, as_of,
+                exclude_symbols=exclude_symbols,
+            ):
                 evt = json.loads(evt_json)
                 t = evt.get("type")
 
