@@ -206,18 +206,21 @@ def test_shanghai_uses_official_dates_and_local_units(tmp_path):
 
 def test_long_feishu_card_keeps_section_and_fits_serialized_body(monkeypatch):
     payloads = []
-    monkeypatch.setattr(webhook_adapter, "_post_feishu",
-                        lambda _url, payload, _secret, **kwargs: payloads.append((payload, kwargs)) or True)
+    def capture(_url, payload, _secret, max_attempts):
+        payloads.append((payload, max_attempts))
+        return True
+
+    monkeypatch.setattr(webhook_adapter, "_post_feishu", capture)
     section = recap_seats.HEADING + "\n荣联科技（公开席位）"
     ok = webhook_adapter.send_feishu_card(
         webhook_adapter.FEISHU_HOOK_PREFIX + "test", "每日复盘", str(DAY3),
         '中文"\\\n' * 10000, "test-secret", tail_md=section,
     )
     assert ok and len(payloads) == 1
-    payload, kwargs = payloads[0]
+    payload, max_attempts = payloads[0]
     # 2026-12-16 15:41 复盘卡 DNS 瞬时失败丢卡后, tail_md 分支改走全量退避重试
     # (不再固定 max_attempts=1); 卡片尺寸二分与末节保留行为不变
-    assert kwargs == {}
+    assert max_attempts == 4
     assert payload["msg_type"] == "interactive"
     assert payload["card"]["elements"][-1]["text"]["content"] == section
     assert len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) < 20000
