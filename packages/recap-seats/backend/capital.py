@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import date, time
 from pathlib import Path
 
+import httpx
 from app.market_time import cn_now, cn_today
 from app.services.dragon_tiger import _local_trading_days
 from app.services.ext_data import (
@@ -20,6 +21,7 @@ from app.services.ext_data import (
 from app.services.recap_capital import CAPITAL_ID, activity, read_day
 
 from . import capital_sources as sources
+from .shenzhen import UnpublishedError
 
 logger = logging.getLogger(__name__)
 _FIELDS = (
@@ -79,7 +81,7 @@ def sync_day(root, day: date, config: ExtConfig) -> dict:
             continue
         try:
             batch = fetch(day)
-            if not batch and day == cn_today():
+            if not batch and (kind == "rank" or day == cn_today()):
                 report[kind] = "待披露"
                 continue
             rows = [{**row, "row_id": f"{kind}:{i:04d}"} for i, row in enumerate(batch)]
@@ -87,6 +89,11 @@ def sync_day(root, day: date, config: ExtConfig) -> dict:
             rows_to_parquet(rows, config, root, snapshot_date=day, keep_strategy_cache=True)
             saved.extend(rows)
             report[kind] = len(batch)
+        except UnpublishedError:
+            report[kind] = "待披露"
+        except httpx.HTTPStatusError as error:
+            logger.warning("复盘资金与大宗 %s %s (HTTP %s)", day, kind, error.response.status_code)
+            report[kind] = "取数失败"
         except Exception as error:  # noqa: BLE001 — isolate optional sources within the scheduled review
             logger.warning("复盘资金与大宗 %s %s (%s)", day, kind, type(error).__name__)
             report[kind] = "取数失败"

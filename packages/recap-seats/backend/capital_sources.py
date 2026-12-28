@@ -10,7 +10,7 @@ import httpx
 from app.services.dragon_tiger import derive_thscode
 
 from . import web
-from .shenzhen import _report
+from .shenzhen import UnpublishedError, _report
 
 RANK_URL = "https://niuniugu.cn/seo/moneyflow/"
 STOCK_URL = "https://niuniugu.cn/seo/stock/"
@@ -34,24 +34,40 @@ def _fraction(value: str) -> float:
 def market_ranks(day: date) -> list[dict]:
     iso = day.isoformat()
     url = RANK_URL + iso
-    page = web.Tables(web._get(url))
+    try:
+        page = web.Tables(web._get(url))
+    except httpx.HTTPStatusError as error:
+        # 缺少日期页时，站点把日期当成牛散名称并返回这一占位页。
+        if error.response.status_code == 404:
+            placeholder = web.Tables(error.response.text)
+            if placeholder.title == f"{iso} 暂无持仓数据" and not placeholder.tables:
+                raise UnpublishedError("牛牛股当日资金榜尚无日期页") from error
+        raise
     if page.title != f"{iso} 主力资金净流入榜":
         raise ValueError("资金榜日期不一致")
     groups = {}
     for heading, table in page.tables:
         if heading not in {"主力净流入前 50 名", "主力净流出前 20 名"}:
             continue
-        if len(table) != (51 if "流入" in heading else 21):
+        inflow = "流入" in heading
+        direction = "主力净流入" if inflow else "主力净流出"
+        columns = ["排名", "股票", "代码", "涨跌幅", "收盘价", direction, "净占比", "换手率", "成交额"]
+        if heading in groups or len(table) != (51 if inflow else 21) or table[0] != columns:
             raise ValueError("市场资金双榜不完整")
         rows = {}
-        for rank, stock, code, change, close, net, _ratio, turnover, amount in table[1:]:
+        for position, row in enumerate(table[1:], 1):
+            rank, stock, code, change, close, net, _ratio, turnover, amount = row
             symbol = derive_thscode(code) or (f"{code}.BJ" if code.isdigit() and code.startswith("920") else None)
             value = web._amount(net)
-            if not symbol or value is None or symbol in rows or (value > 0) != ("流入" in heading):
-                raise ValueError("资金榜方向、代码或金额异常")
+            turnover_amount = web._amount(amount)
+            if (
+                rank != str(position) or not stock or not symbol or symbol in rows
+                or not value or (value > 0) != inflow or not turnover_amount or turnover_amount < 0
+            ):
+                raise ValueError("资金榜名次、方向、代码或金额异常")
             rows[symbol] = {
                 "symbol": symbol, "stock": stock, "kind": "rank", "date": iso, "source": "牛牛股",
-                "source_url": url, "rank": int(rank), "net": value, "amount": web._amount(amount),
+                "source_url": url, "rank": position, "net": value, "amount": turnover_amount,
                 "change": _fraction(change), "turnover": _fraction(turnover), "close": _number(close),
             }
         groups[heading] = rows

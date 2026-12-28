@@ -8,6 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import FastAPI
 
@@ -46,7 +47,7 @@ def _install(root):
     preview = store.inspect(data)
     store.install(data, preview["digest"], preview["revision"])
     start_managed_extensions(app, ExtensionContext(BACKEND_EXTENSION_API_VERSION, root, SimpleNamespace()))
-    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.2.1"}
+    assert app.state.managed_extension_versions == {"tsp.recap-seats": "1.2.2"}
     return app.state
 
 
@@ -202,6 +203,99 @@ def test_shanghai_uses_official_dates_and_local_units(tmp_path):
     assert (star["net"], star["scope"], star["start_date"]) == (9000, "multi", "2026-12-09")
     with pytest.raises(ValueError, match="日期错位"):
         shanghai.parse(DAY2, "sh_main", official)
+
+
+def test_shanghai_main_mixed_seats_and_investor_categories(tmp_path):
+    plugin = _install(tmp_path).extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    shanghai = sys.modules[type(plugin).__module__].shanghai
+    day = date(2026, 12, 14)
+    ordinary = {
+        "secType": "A", "secCode": "603890", "secAbbr": "春秋电子", "tradeDate": "20261214",
+        "refType": "1", "abnormalStart": "20261210", "abnormalEnd": "20261214",
+        "branchNameB": "某营业部", "branchTxAmtB": "200", "branchNameS": "某营业部", "branchTxAmtS": "100",
+    }
+    aggregate = {
+        "secType": "A", "secCode": "603359", "secAbbr": "*ST东珠", "tradeDate": "20261214",
+        "refType": "Z6", "unnormalStart": "20261204", "unnormalEnd": "20261214",
+        "A00": {"investorDesc": "自然人", "investorTxAmtB": "6768.61"},
+    }
+
+    def parse(*batch):
+        return shanghai.parse(day, "sh_main", {"pageHelp": {"data": list(batch)}})
+
+    summary, seat = parse(ordinary, aggregate)
+    assert summary["kind"] == "listed" and summary["scope"] == "multi"
+    assert summary["start_date"] == "2026-12-04" and summary["symbol"] == "603359.SH"
+    assert summary["seat"] is summary["buy"] is summary["sell"] is summary["net"] is None
+    assert "严重异常" in summary["reason"]
+    assert seat["kind"] == "seat" and seat["net"] == 100 and seat["start_date"] == "2026-12-10"
+    with pytest.raises(ValueError, match="期间"):
+        parse(ordinary, {**aggregate, "refType": "11"})
+    with pytest.raises(ValueError, match="期间"):
+        parse(ordinary, {**aggregate, "unnormalEnd": "20261213"})
+    with pytest.raises(ValueError, match="明细"):
+        parse({k: v for k, v in ordinary.items() if not k.startswith("branch")})
+    star = {
+        **aggregate, "secCode": "688066", "refType": "10",
+        "unnormalStartDate": "20261204", "unnormalEndDate": "20261214",
+    }
+    row, = shanghai.parse(day, "sh_star", {"pageHelp": {"data": [star]}})
+    assert row["kind"] == "listed" and row["seat"] is None and row["start_date"] == "2026-12-04"
+
+
+def test_capital_rank_missing_and_partial_pages_leave_no_coverage(tmp_path, monkeypatch):
+    from app.services.recap_capital import CAPITAL_ID, read_day
+
+    plugin = _install(tmp_path).extension_registry.get_ext_collector("tsp.recap-seats").implementation
+    capital = sys.modules[type(plugin).__module__].capital
+    day = date(2026, 12, 28)
+    monkeypatch.setattr(capital, "cn_today", lambda: date(2026, 12, 29))
+    monkeypatch.setattr(capital.sources, "sz_blocks", lambda _: [])
+    monkeypatch.setattr(capital.sources, "sh_blocks", lambda _: [])
+    config = ExtConfigStore(tmp_path).get(CAPITAL_ID)
+    url = capital.sources.RANK_URL + str(day)
+
+    def serve(status, html):
+        def get(actual_url, **kwargs):
+            assert actual_url == url and not kwargs["follow_redirects"]
+            return httpx.Response(status, text=html, request=httpx.Request("GET", url))
+
+        monkeypatch.setattr(capital.sources.httpx, "get", get)
+
+    serve(404, "<h1>2026-12-28 暂无持仓数据</h1>")
+    assert capital.sync_day(tmp_path, day, config)["rank"] == "待披露"
+    serve(404, "<h1>Not Found</h1>")
+    assert capital.sync_day(tmp_path, day, config)["rank"] == "取数失败"
+    serve(200, "<h1>2026-12-25 主力资金净流入榜</h1>")
+    assert capital.sync_day(tmp_path, day, config)["rank"] == "取数失败"
+    serve(200, "<h1>2026-12-28 主力资金净流入榜</h1><h2>主力净流入前 50 名</h2><table></table>")
+    assert capital.sync_day(tmp_path, day, config)["rank"] == "取数失败"
+    assert {row["kind"] for row in read_day(tmp_path, day)} == {"coverage_block_sz", "coverage_block_sh"}
+
+    def table(direction, size, code, net):
+        header = f"排名 股票 代码 涨跌幅 收盘价 主力净流{direction} 净占比 换手率 成交额".split()
+        items = [header, *([
+            n, "示例股票", f"{code + n:06d}", "1%", "10", net, "2%", "3%", "1亿元",
+        ] for n in range(1, size + 1))]
+        return (
+            f"<h2>主力净流{direction}前 {size} 名</h2><table>"
+            + "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>" for cells in items)
+            + "</table>"
+        )
+
+    complete = (
+        "<h1>2026-12-28 主力资金净流入榜</h1>"
+        + table("入", 50, 600000, "1万元")
+        + table("出", 20, 300000, "-1万元")
+    )
+    serve(200, complete.replace("<td>50</td>", "<td>49</td>", 1))
+    assert capital.sync_day(tmp_path, day, config)["rank"] == "取数失败"
+    serve(200, complete)
+    assert capital.sync_day(tmp_path, day, config) == {"rank": 70}
+    assert sum(row["kind"] == "coverage_rank" for row in read_day(tmp_path, day)) == 1
+    serve(503, "")
+    assert capital.sync_day(tmp_path, day, config) == {}
+    assert sum(row["kind"] == "rank" for row in read_day(tmp_path, day)) == 70
 
 
 def test_long_feishu_card_keeps_section_and_fits_serialized_body(monkeypatch):
