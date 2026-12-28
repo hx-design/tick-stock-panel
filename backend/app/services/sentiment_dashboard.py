@@ -116,7 +116,7 @@ def _scan_partitions(data_dir: Path, days: list[date]) -> pl.DataFrame:
 _INSTRUMENT_COLS = ["symbol", "name", "limit_up", "limit_down", "listing_date", "as_of"]
 
 
-def _load_instruments(data_dir: Path) -> pl.DataFrame:
+def load_instruments(data_dir: Path) -> pl.DataFrame:
     """读取 instruments 维表快照(涨跌停判定价/新股窗口/ST 判定用)。"""
     inst_dir = Path(data_dir) / "instruments"
     if not inst_dir.exists():
@@ -132,7 +132,7 @@ def _load_instruments(data_dir: Path) -> pl.DataFrame:
 
 def load_st_symbols(data_dir: Path) -> frozenset[str]:
     """当前维表快照中名称含 ST 标记的 symbol 集合(大写)。"""
-    inst = _load_instruments(data_dir)
+    inst = load_instruments(data_dir)
     if inst.is_empty() or "name" not in inst.columns:
         return frozenset()
     st = inst.filter(polars_is_risk_warning_name(pl.col("name")))
@@ -160,7 +160,7 @@ def prepare_window(data_dir: Path, end_date: date, history_days: int = HISTORY_D
 
     df = compute_indicators(df, needed={"change_pct", "ma20"})
 
-    instruments = _load_instruments(data_dir)
+    instruments = load_instruments(data_dir)
     if instruments is not None and not instruments.is_empty():
         df = compute_limit_signals(
             df, instruments,

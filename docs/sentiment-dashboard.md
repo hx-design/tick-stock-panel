@@ -62,6 +62,28 @@ DATA_DIR=/path/to/data uv run python -m scripts.build_sentiment_dashboard --stdo
 
 只读 enriched/instruments，只写 `sentiment/` 目录；重复运行按日期覆盖同名文件。无任何调度或自动化，由使用者手动或自行集成。
 
+## 盘中 live 快照（item 781）
+
+日档定版之外，交易时段内由**独立守护进程**维护当日实时情绪读数，播报 engine 与各 Agent 即读即得，绝不取用时现算。
+
+**文件契约（优先）**：`<data_dir>/sentiment/live.json`，字段：`schema`（`tsp.sentiment.live/1`）、`as_of`（快照时戳，北京时间）、`trade_date`、`session`（morning/afternoon/standby/weekend）、`is_closed`（15:00 后首笔成功快照置 true 并保留末态，当日不再拉取）、`calibration`（盘中口径，含与日档的差异声明）、`metrics`（实时涨停/跌停/炸板池/炸板率/封板率/最高板/连板/首板/实时1进2/昨涨停开溢价与当前溢价中位/大面/核按钮/涨跌家数/全市场中位涨跌/>MA20 宽度）、`gate_preview`（日档闸门口径的盘中预览，advisory）、`baselines`（近 20 日滚动基线，会话启动时从日档 JSON 读一次，盘中只读）。读取端可 `from app.services.sentiment_live import read_live_snapshot` 直调，缺失/损坏返回 None。
+
+**选型**：不挂接 TSP 服务进程（需重启且行情回调线程禁止重计算），而是独立进程直接消费本机已配置的自定义行情源（`data/data_sources/eltdx.yaml` → 127.0.0.1:3021 tick adapter 全市场快照，与 TSP 服务同源同配置），对 TSP 运行路径与四窗链路零改动。涨跌停判定价/连板递推复用引擎盘中路径 `_compute_limit_signals_today`，与日档同源。
+
+**节奏与待机**：工作日 09:25–11:30:30 / 12:59–15:05（北京时间）按 `--interval`（默认 45s，下限 10s）拉取；其余时间安静待机（仅时钟检查，不拉数据）。拉取失败保留上一份 live.json 并记日志，进程不退出。日志默认在 `<data_dir>/sentiment/live-daemon.log`。
+
+```bash
+cd backend
+nohup .venv/bin/python -m scripts.run_sentiment_live >/dev/null 2>&1 &   # 常驻
+.venv/bin/python -m scripts.run_sentiment_live --once                    # 单次快照(调试)
+kill <pid>                                                               # 停止
+```
+
+**已知偏差（相对日档定版）**：溢价参考价优先用快照 `prev_close`（交易所参考价），缺失回退昨日原始收盘（除权日个别标的可能偏差）；>MA20 用原始价 MA20（日档为前复权口径，仅近 20 日内除权标的可能有差异）；盘中 1进2 随封板状态变化，以日档定版为准。
+
+**回放验证**（`scripts/replay_sentiment_live --date YYYY-MM-DD`，用 `kline_minute` 全市场分钟 K 重建历史时点快照）：2026-12-25 收盘末态与日档定版 12 项核心指标中 9 项逐位一致（涨停 24、最高 4 板、连板 7、首板 17、1进2=7.27%、开/收溢价中位数、大面 22、核按钮 5 全部相同）；差异 3 项均为回放保真度问题而非计算缺陷——分钟线不含 09:25 集合竞价极值（当日 2092 只股票日内高点高于分钟线最高价，炸板 17 vs 21）、1 只股票收盘价分钟线与日 K 不一致（跌停 68 vs 69）、原始价 vs 复权 MA20（宽度 23.56% vs 23.21%）。生产 live 快照的 `high` 来自与日 K 同源的 TDX 全推行情（含竞价极值），预期无此缺口。2026-12-28 分钟数据仅到 11:30（午后采集缺失），仅作盘中演化定性参考，不用于收盘对比。
+
+
 ## 与既有模块的关系（盘点结论）
 
 | 模块 | 计算 | 复用方式 |
