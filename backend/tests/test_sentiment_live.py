@@ -258,7 +258,13 @@ def test_read_live_snapshot_missing_returns_none(tmp_path):
     assert sl.read_live_snapshot(tmp_path) is None
 
 
-def test_fetch_realtime_rows_no_source_fails_closed(tmp_path):
+def test_fetch_realtime_rows_no_source_fails_closed(tmp_path, monkeypatch):
+    # 隔离本机已安装的外部插件 (如 tdxquant 的 eltdx_rpc/tencent: import 时即注册,
+    # 且 origin=external 会在 load_all 中保留) — 否则测试依赖所在机器的插件环境
+    from app.data_providers.custom import loader
+
+    monkeypatch.setattr(loader, "_PROVIDERS", {})
+    monkeypatch.setattr(loader, "_PLUGIN_STATUS", {})
     (tmp_path / "data_sources").mkdir(parents=True)
     try:
         sl.fetch_realtime_rows(tmp_path)
