@@ -24,6 +24,7 @@ vi.mock('@/lib/api', () => ({
   watchlistList: vi.fn(async () => ({ items: [] })),
   watchlistGroups: vi.fn(async () => ({ groups: [] })),
   positionPolicyList: vi.fn(async () => ({ policies: [] })),
+  etfSyncStatus: vi.fn(async () => ({ config: { allow_network: true, actions_source: 'route' }, direct_sources: [] })),
   factorColumns: vi.fn(async () => ({ columns: [] })),
   factorLibrary: vi.fn(async () => ({ factors: [] })),
   instrumentSearch: vi.fn(async () => ({ results: [] })),
@@ -97,6 +98,29 @@ async function renderPage() {
 function runButton(): HTMLButtonElement | undefined {
   return [...host.querySelectorAll('button')].find(b => b.textContent?.includes('运行回测'))
 }
+
+it.each([
+  [{ benchmark_return: .04, excess_return: .08, alpha: .252 }, ['+4.00%', '+8.00%', '+25.20%']],
+  [{ benchmark_return: null, excess_return: null, alpha: null }, ['年化 Alpha', '同期上证']],
+  [{ benchmark_return: .03, excess: .09 }, ['+3.00%', '+9.00%']],
+  [{}, ['年化 Alpha', '同期上证']],
+] as const)('使用引擎指标并保留历史报告的已存超额收益 %o', async (stats, expected) => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 1, isPending: false, progress: null, error: null, reconnecting: false,
+    result: {
+      run_id: 'benchmark', config: { mode: 'position' }, elapsed_ms: 1, error: null,
+      strategy_info: { id: 'grouped', name: '观察组策略' } as StrategyBacktestResult['strategy_info'],
+      stats: { total_return: .12, ...stats }, equity_curve: [], trades: [], per_symbol_stats: [], drawdown_curve: [],
+      benchmark_curve: [{ date: '2026-01-05', value: 100 }, { date: '2026-01-06', value: 120 }],
+    },
+  })
+  await renderPage()
+  for (const label of expected) expect(host.textContent).toContain(label)
+  expect(host.textContent).not.toContain('+20.00%')
+  expect(host.textContent).not.toContain('-8.00%')
+})
 
 it('叠加条件为空时隐藏回测过滤摘要', async () => {
   const { api } = await import('@/lib/api')
@@ -186,18 +210,39 @@ it('回测过滤可从模拟模式下方直接配置', async () => {
   expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ regime_filter: { states: ['strong'] } }))
 })
 
-it('策略回测隐藏新选择中的归档策略并支持自定义分组', async () => {
+it('策略回测隐藏新选择中的归档策略并支持搜索与自定义分组', async () => {
   const { api } = await import('@/lib/api')
   vi.mocked(api.dataStatus).mockResolvedValue(busy)
   vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
   await renderPage()
-  expect(host.textContent).toContain('观察组策略')
-  expect(host.textContent).toContain('未分组策略')
-  expect(host.textContent).not.toContain('归档策略')
-  const filter = host.querySelector<HTMLSelectElement>('select[aria-label="策略分组"]')!
-  await act(async () => { filter.value = 'g'; filter.dispatchEvent(new Event('change', { bubbles: true })) })
-  expect(host.textContent).not.toContain('未分组策略')
-  expect(host.textContent).toContain('观察组策略')
+  const pickerBtn = host.querySelector<HTMLButtonElement>('button[aria-label="选择策略"]')!
+  await act(async () => pickerBtn.click())
+  const modal = document.body.querySelector('[role="dialog"]')!
+  expect(modal.textContent).toContain('观察组策略')
+  expect(modal.textContent).toContain('未分组策略')
+  expect(modal.textContent).not.toContain('归档策略')
+
+  const groupBtn = [...modal.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="策略分组"] button')]
+    .find(button => button.textContent?.includes('观察组'))!
+  await act(async () => groupBtn.click())
+  expect(modal.textContent).not.toContain('未分组策略')
+  expect(modal.textContent).toContain('观察组策略')
+
+  const allGroupBtn = [...modal.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="策略分组"] button')]
+    .find(button => button.textContent?.includes('全部分组'))!
+  await act(async () => allGroupBtn.click())
+  const searchInput = modal.querySelector<HTMLInputElement>('input[aria-label="搜索策略"]')!
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  await act(async () => {
+    setValue.call(searchInput, '未分组')
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(modal.textContent).toContain('未分组策略')
+  expect(modal.textContent).not.toContain('观察组策略')
+
+  await act(async () => modal.querySelector<HTMLButtonElement>('[data-strategy-option="ungrouped"]')!.click())
+  expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+  expect(pickerBtn.textContent).toContain('未分组策略')
 })
 
 it('已保存的归档策略仍能载入, 恢复后缓存刷新可重新选择', async () => {
@@ -240,6 +285,126 @@ it('普通回测默认前复权，可直接选择后复权运行', async () => {
   await act(async () => { select.value = 'hfq'; select.dispatchEvent(new Event('change', { bubbles: true })) })
   await act(async () => runButton()!.click())
   expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ price_basis: 'hfq' }))
+})
+
+it('普通分钟回测区分买入次日开盘和收盘，模拟盘说明不覆盖已选时点', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], execution_backend: 'minute_filter', max_hold_days: 1,
+    minute_display: { summary: '模拟盘在下一交易日收盘卖出。' },
+    params: [], params_defaults: {}, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'], timeframes: ['1m'],
+  } as StrategyDetail)
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped', exitFill: 'open_t+1',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  expect(host.textContent).toContain('模拟盘在下一交易日收盘卖出。')
+  expect(host.textContent).toContain('到期按买入次日开盘价卖出')
+  const select = [...host.querySelectorAll('select')].find(control => control.textContent?.includes('买入次日收盘'))!
+  expect(select.value).toBe('open_t+1')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ exit_fill: 'open_t+1' }))
+  await act(async () => { select.value = 'close_t'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(host.textContent).toContain('到期按买入次日收盘价卖出')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ exit_fill: 'close_t' }))
+})
+
+it.each([false, true])('限价分钟策略允许调整最长持仓并保留开盘退出，封板提前退出 %s', async exitOnSeal => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.enginePriceViews).mockResolvedValue([
+    { provider_id: PRO_DYNAMIC_PRICE_PROVIDER, mode: 'extension', state: 'available', ordinary_backtest: true },
+  ])
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], execution_backend: 'minute_filter', minute_entry: 'next_minute_limit',
+    minute_position_limit: 2, exit_on_entry_seal: exitOnSeal, max_hold_days: exitOnSeal ? 2 : 1,
+    params: [], params_defaults: {}, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'], timeframes: ['1m'],
+  } as StrategyDetail)
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped', entryFill: 'close_t', exitFill: 'close_t', minuteFill: true,
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  expect(host.textContent).toContain('下一分钟限价')
+  expect(host.textContent).toContain(exitOnSeal ? '未封板则 T+2 开盘' : 'T+1 开盘')
+  expect(host.textContent).not.toContain('信号分钟收盘')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    exit_fill: 'open_t+1', minute_fill: false, overrides: expect.objectContaining({ max_hold_days: exitOnSeal ? 2 : 1 }),
+  }))
+  const buttons = () => [...host.querySelectorAll('button')]
+  await act(async () => buttons().find(button => button.textContent?.startsWith('回测配置'))!.click())
+  await act(async () => buttons().find(button => button.textContent === '风控触发')!.click())
+  const input = [...host.querySelectorAll('input')].find(el => el.labels?.[0]?.textContent?.includes('最长持仓'))!
+  expect(input.value).toBe(exitOnSeal ? '2' : '1')
+  const editDays = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('focusout', { bubbles: true }))
+  })
+  await editDays('3')
+  expect(input.value).toBe('3')
+  expect(host.textContent).toContain(`策略默认 ${exitOnSeal ? 2 : 1} 个交易日`)
+  await editDays('')
+  expect(input.value).toBe(exitOnSeal ? '2' : '1')
+  await editDays('3')
+  await act(async () => buttons().find(button => button.textContent === '完成')!.click())
+  expect(host.textContent).toContain(exitOnSeal ? '当天封板则 T+1 开盘退出，未封板则 T+3 开盘' : 'T+3 开盘退出')
+  expect(api.strategySaveConfig).not.toHaveBeenCalled()
+  const price = [...host.querySelectorAll<HTMLSelectElement>('select')]
+    .find(control => control.closest('label')?.textContent?.includes('复权方式'))!
+  await act(async () => { price.value = 'dynamic'; price.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(host.textContent).not.toContain('动态复权支持 A 股日线策略')
+  expect(host.textContent).toContain('原始分钟价')
+  expect(runButton()?.disabled).toBe(false)
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    price_basis: 'dynamic', exit_fill: 'open_t+1', minute_fill: false, overrides: expect.objectContaining({ max_hold_days: 3 }),
+  }))
+})
+
+it('动态复权结果按已完成的分钟回测标注成交价，不受当前表单切换影响', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 1, isPending: false, progress: null, error: null, reconnecting: false,
+    result: {
+      run_id: 'minute-dynamic',
+      config: { price_basis: 'dynamic', mode: 'position' },
+      strategy_info: { id: 'grouped', name: '分钟策略回放', execution_backend: 'minute_filter' } as StrategyBacktestResult['strategy_info'],
+      stats: {}, equity_curve: [], drawdown_curve: [], trades: [], per_symbol_stats: [],
+      elapsed_ms: 1, error: null,
+    },
+  })
+  await renderPage()
+  expect(host.textContent).toContain('按原始分钟价买入、原始日 K 卖出')
+  const title = [...host.querySelectorAll('span')].find(span => span.textContent === '分钟策略回放')
+  expect(title?.parentElement?.textContent).toContain('动态复权')
+})
+
+it('09:26 竞价策略展示并提交固定的连续竞价成交口径', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], entry_execution: 'post_auction', params: [], params_defaults: {}, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'], timeframes: ['1d'],
+  } as StrategyDetail)
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped', entryFill: 'close_t', exitFill: 'close_t', minuteFill: true,
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  expect(host.textContent).toContain('09:30 连续竞价限价')
+  expect(host.textContent).toContain('到期日开盘')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    entry_fill: 'open_t', exit_fill: 'open_t+1', minute_fill: false,
+  }))
 })
 
 it('runs authorized dynamic adjustment in the existing strategy form', async () => {
@@ -288,4 +453,318 @@ it('runs authorized dynamic adjustment in the existing strategy form', async () 
   }))
   await changePrice('hfq')
   expect(runButton()).toBeDefined()
+})
+
+it('选定策略未运行前展示策略就绪概览，且支持展开交易费率设置', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0],
+    description: '放量站上均线买入',
+    params: [],
+    params_defaults: {},
+    basic_filter: {},
+    scoring: {},
+    scoring_directions: {},
+    entry_signals: ['limit_up'],
+    exit_signals: [],
+    stop_loss: -0.05,
+    asset_types: ['stock'],
+    timeframes: ['1d'],
+  } as unknown as StrategyDetail)
+  storage.strategyBacktestLast.set({ selectedStrategy: 'grouped' } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+
+  expect(host.textContent).toContain('就绪 · 待运行')
+  expect(host.textContent).toContain('放量站上均线买入')
+  expect(host.textContent).toContain('止损 5%')
+
+  // 交易费率默认折叠，点击后展开输入框
+  const feeToggle = [...host.querySelectorAll<HTMLButtonElement>('button')]
+    .find(b => b.textContent?.includes('交易费率'))!
+  expect(feeToggle.getAttribute('aria-expanded')).toBe('false')
+  expect(host.textContent).not.toContain('印花税 ‰')
+  await act(async () => feeToggle.click())
+  expect(feeToggle.getAttribute('aria-expanded')).toBe('true')
+  expect(host.textContent).toContain('印花税 ‰')
+})
+
+it('支持切换未来数据检查开关并在运行回测时透传 audit_future_leak', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0],
+    description: '放量站上均线买入',
+    params: [],
+    params_defaults: {},
+    basic_filter: {},
+    scoring: {},
+    scoring_directions: {},
+    entry_signals: ['limit_up'],
+    exit_signals: [],
+    asset_types: ['stock'],
+    timeframes: ['1d'],
+  } as unknown as StrategyDetail)
+  storage.strategyBacktestLast.set({ selectedStrategy: 'grouped' } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+
+  const checkbox = [...host.querySelectorAll('label')]
+    .find(label => label.textContent?.includes('未来数据检查'))
+    ?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+  expect(checkbox?.checked).toBe(true)
+
+  await act(async () => { checkbox!.click() })
+  expect(checkbox?.checked).toBe(false)
+  expect(host.textContent).toContain('省内存快速模式')
+
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    strategy_id: 'grouped',
+    audit_future_leak: false,
+  }))
+})
+
+it('支持在回测配置中切换涨停锁仓与止盈时机并透传 overrides', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0],
+    params: [],
+    params_defaults: {},
+    basic_filter: {},
+    scoring: {},
+    scoring_directions: {},
+    entry_signals: ['limit_up'],
+    exit_signals: [],
+    take_profit: 0.08,
+    hold_limit_up: false,
+    take_profit_mode: 'intraday',
+    asset_types: ['stock'],
+    timeframes: ['1d'],
+  } as unknown as StrategyDetail)
+  vi.mocked(startBacktest).mockClear()
+  storage.strategyBacktestLast.set({ selectedStrategy: 'grouped' } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+
+  const settingsBtn = [...host.querySelectorAll<HTMLButtonElement>('button')]
+    .find(button => button.textContent?.startsWith('回测配置'))!
+  await act(async () => settingsBtn.click())
+
+  const dialog = host.querySelector('[role="dialog"]')!
+  const lockCheckbox = [...dialog.querySelectorAll('label')]
+    .find(l => l.textContent?.includes('涨停锁仓不卖'))!
+    .querySelector<HTMLInputElement>('input[type="checkbox"]')!
+  const tpSelect = [...dialog.querySelectorAll('label')]
+    .find(l => l.textContent?.includes('固定止盈时机'))!
+    .querySelector<HTMLSelectElement>('select')!
+
+  await act(async () => { lockCheckbox.click() })
+  await act(async () => {
+    tpSelect.value = 'close'
+    tpSelect.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="关闭回测配置"]')!.click())
+
+  expect(host.textContent).toContain('涨停锁仓')
+  expect(host.textContent).toContain('收盘止盈 8%')
+
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    strategy_id: 'grouped',
+    overrides: expect.objectContaining({
+      hold_limit_up: true,
+      take_profit_mode: 'close',
+    }),
+  }))
+})
+
+it('动态分钟卖点独立于日线退出设置，保留单仓和最多两日的回测参数', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], execution_backend: 'minute_filter', minute_entry: 'next_minute_limit',
+    minute_position_limit: 1, minute_exit: 'sample_exit', max_hold_days: 2,
+    minute_display: {
+      entry_label: '示例入场', exit_label: '示例出场', exit_hint: '示例时点',
+      options: [{ days: 2, label: '示例两天', rule: '示例退出规则' }, { days: 1, label: '示例一天' }],
+      preset: { capital: 31000, positions: 1, exposure: 85, label: '示例仓位' },
+    },
+    params: [], params_defaults: { wait_minutes: 1 }, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'], timeframes: ['1m'],
+  } as StrategyDetail)
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped', entryFill: 'close_t', exitFill: 'close_t', minuteFill: true, mode: 'position',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  const buttons = () => [...host.querySelectorAll('button')]
+  expect(host.textContent).toContain('示例出场')
+  expect(host.textContent).toContain('示例时点')
+  expect(host.textContent).toContain('示例入场')
+  expect(host.textContent).toContain('示例退出规则')
+  expect(host.textContent).not.toContain('仅按风控/持仓上限退出')
+  expect(host.textContent).not.toContain('T+2 开盘退出')
+  await act(async () => buttons().find(b => b.textContent?.includes('示例仓位'))!.click())
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    max_positions: 1, initial_capital: 31000, max_exposure_pct: 0.85, minute_fill: false,
+    overrides: expect.objectContaining({ max_hold_days: 2 }),
+  }))
+  await act(async () => buttons().find(b => b.textContent?.startsWith('回测配置'))!.click())
+  await act(async () => buttons().find(b => b.textContent === '风控触发')!.click())
+  const hold = [...host.querySelectorAll('select')].find(el => el.textContent?.includes('示例两天'))!
+  expect(hold.value).toBe('2')
+  await act(async () => { hold.value = '1'; hold.dispatchEvent(new Event('change', { bubbles: true })) })
+  await act(async () => buttons().find(b => b.textContent === '完成')!.click())
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ overrides: expect.objectContaining({ max_hold_days: 1 }) }))
+})
+
+it('ETF 回测只导入同类自选，使用零印花税，保留股票费率', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.watchlistList).mockResolvedValue({ symbols: [
+    { symbol: '510300.SH', added_at: '', asset_type: 'etf' },
+    { symbol: '600000.SH', added_at: '', asset_type: 'stock' },
+    { symbol: '000001.SH', added_at: '', asset_type: 'index' },
+  ] })
+  storage.strategyBacktestLast.set({
+    assetType: 'etf', selectedStrategy: 'grouped', stampTax: '0.5', symbols: '510300.SH',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  const etfStrategy = { ...libraryStrategies[0], id: 'grouped', asset_types: ['etf'], params: [],
+    params_defaults: {}, basic_filter: {}, entry_signals: [], exit_signals: [], timeframes: ['1d'] } as StrategyDetail
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [etfStrategy], load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue(etfStrategy)
+  await renderPage()
+  const buttons = () => [...host.querySelectorAll('button')]
+  expect(host.textContent).toContain('税0‰')
+  await act(async () => buttons().find(b => b.textContent?.startsWith('回测配置'))!.click())
+  await act(async () => { await new Promise(r => setTimeout(r, 40)) })
+  expect(host.textContent).toContain('导入自选(1)')
+  expect(host.querySelector('input[placeholder="搜索 ETF 名称或代码"]')).not.toBeNull()
+  await act(async () => buttons().find(b => b.textContent === 'ETF')!.click())
+  expect(host.textContent).toContain('510300')
+  await act(async () => buttons().find(b => b.textContent === '股票')!.click())
+  expect(host.textContent).toContain('税0.5‰')
+})
+
+it('ETF 分钟回测按基金覆盖日期校验并传递日内离场时间', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    ...busy,
+    minute: { earliest_date: '2021-01-01', latest_date: '2026-12-18', trading_days: 900 },
+    etf_minute: { earliest_date: '2026-12-16', latest_date: '2026-12-17', trading_days: 2 },
+  } as DataStatus)
+  const strategy = { ...libraryStrategies[0], id: 'grouped', asset_types: ['etf'], timeframes: ['1m'],
+    execution_backend: 'minute_filter', params: [], params_defaults: {}, basic_filter: {},
+    scoring: {}, entry_signals: [], exit_signals: [] } as StrategyDetail
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [strategy], load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue(strategy)
+  storage.strategyBacktestLast.set({
+    assetType: 'etf', selectedStrategy: 'grouped', start: '2026-12-01', end: '2026-12-17',
+    minuteFill: true, mode: 'position',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  const buttons = () => [...host.querySelectorAll('button')]
+  expect(host.textContent).toContain('本地 ETF 分钟K 2026-12-16')
+  expect(host.textContent).not.toContain('2021-01-01')
+  expect(host.textContent).toContain('T+1 基金最早下一交易日卖出')
+  expect(runButton()!.disabled).toBe(true)
+  await act(async () => buttons().find(b => b.textContent === '从 2026-12-16 开始')!.click())
+  expect(runButton()!.disabled).toBe(false)
+  await act(async () => buttons().find(b => b.textContent === '全部')!.click())
+  const time = host.querySelector<HTMLInputElement>('input[aria-label="T+0 离场信号时间"]')!
+  expect(time.value).toBe('14:50')
+  async function setTime(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(time, value)
+      time.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  await setTime('12:00')
+  expect(runButton()!.disabled).toBe(true)
+  await setTime('11:00')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    asset_type: 'etf', stamp_tax_pct: 0, minute_fill: false, start: '2026-12-16',
+    overrides: expect.objectContaining({ etf_exit_time: '11:00' }),
+  }))
+  await act(async () => buttons().find(b => b.textContent?.startsWith('回测配置'))!.click())
+  await act(async () => buttons().find(b => b.textContent === '风控触发')!.click())
+  expect(host.textContent).toContain('11:00 确认')
+  await act(async () => buttons().find(b => b.textContent === '完成')!.click())
+  const toggle = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('T+0 定时离场'))!
+  await act(async () => toggle.querySelector('input')!.click())
+  expect(time.disabled).toBe(true)
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    overrides: expect.objectContaining({ etf_exit_time: null }),
+  }))
+})
+
+it('ETF 限价、盘口、仓位策略和分红选项提交到工作台回测', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    ...busy,
+    minute: { earliest_date: '2021-01-01', latest_date: '2026-12-18', trading_days: 900 },
+    etf_minute: { earliest_date: '2026-12-16', latest_date: '2026-12-17', trading_days: 2 },
+  } as DataStatus)
+  const strategy = { ...libraryStrategies[0], id: 'grouped', asset_types: ['etf'], timeframes: ['1m'],
+    execution_backend: 'minute_filter', params: [], params_defaults: {}, basic_filter: {},
+    scoring: {}, entry_signals: [], exit_signals: [] } as StrategyDetail
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [strategy], load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue(strategy)
+  vi.mocked(api.positionPolicyList).mockResolvedValue({ policies: [
+    { id: 'up_size', label: '半仓', params: [], description: '', source_file: '' },
+  ], errors: {} })
+  storage.strategyBacktestLast.set({
+    assetType: 'etf', selectedStrategy: 'grouped', start: '2026-12-16', end: '2026-12-17',
+    mode: 'position', positionSizing: 'policy', positionPolicyId: 'up_size',
+    positionPolicyParams: { scale: 0.4 },
+  } as unknown as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  async function select(label: string, value: string) {
+    const node = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!
+    await act(async () => {
+      node.value = value
+      node.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+  }
+  async function number(label: string, value: string) {
+    const node = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value)
+      node.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  await select('买入委托', 'ticks')
+  await number('买入加减档数', '-1')
+  await select('卖出委托', 'price')
+  expect(runButton()!.disabled).toBe(true)
+  await number('卖出限价', '7.591')
+  await select('盘口排队', 'estimate')
+  await number('前方排队手数', '20')
+  expect(host.textContent).toContain('前方手数由你设定')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    position_sizing: 'policy', position_policy: 'up_size', position_policy_params: { scale: 0.4 },
+    overrides: expect.objectContaining({
+      etf_orders: { buy: { ticks: -1 }, sell: { price: 7.591 }, queue: 'estimate', ahead_lots: 20 },
+    }),
+  }))
+  await select('买入委托', 'signal')
+  await select('卖出委托', 'signal')
+  expect(host.textContent).toContain('sell_limit_price')
+  await select('盘口排队', 'depth')
+  expect(host.textContent).toContain('etf_depth5')
+  const toggle = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('仅本次联网补查'))!
+  await act(async () => toggle.querySelector('input')!.click())
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    overrides: expect.objectContaining({ etf_orders: expect.objectContaining({ buy: { signal: true }, sell: { signal: true }, queue: 'depth', public_actions: true }) }),
+  }))
+  expect(toggle.querySelector('input')!.checked).toBe(false)
 })

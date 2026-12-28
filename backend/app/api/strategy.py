@@ -184,6 +184,9 @@ def _strategy_detail(
     scoring = effective_scoring(s.meta.get("scoring"), overrides)
     scoring_directions = effective_scoring_directions(overrides)
     params_defaults = {p["id"]: p["default"] for p in s.meta.get("params", [])}
+    max_hold_days = (overrides or {}).get("max_hold_days", s.max_hold_days)
+    if max_hold_days is None and s.meta.get("minute_entry") == "next_minute_limit":
+        max_hold_days = s.max_hold_days
 
     if overrides:
         if overrides.get("basic_filter"):
@@ -196,7 +199,10 @@ def _strategy_detail(
     name = overrides.get("name", s.meta.get("name", "")) if overrides else s.meta.get("name", "")
     description = overrides.get("description", s.meta.get("description", "")) if overrides else s.meta.get("description", "")
 
+    from app.strategy_library import display_options
+
     return {
+        **display_options(s),
         "id": s.meta["id"],
         "name": name or s.meta.get("name", ""),
         "description": description or s.meta.get("description", ""),
@@ -204,6 +210,17 @@ def _strategy_detail(
         "source": s.source,
         "research_only": s.meta.get("research_only", False),
         "execution_backend": s.execution_backend,
+        **({
+            "etf_orders": (overrides or {}).get("etf_orders", s.meta.get("etf_orders", {})),
+            "etf_exit_time": (overrides or {}).get("etf_exit_time", "14:50"),
+        } if s.execution_backend == "minute_filter" and "etf" in s.meta.get("asset_types", []) else {}),
+        **({
+            "minute_entry": "next_minute_limit",
+            "minute_position_limit": s.meta.get("minute_position_limit"),
+            **({"minute_exit": s.meta["minute_exit"]} if s.meta.get("minute_exit") else {}),
+            "exit_on_entry_seal": bool(s.meta.get("exit_on_entry_seal")),
+        } if s.meta.get("minute_entry") == "next_minute_limit" else {}),
+        **({"entry_execution": "post_auction"} if s.meta.get("entry_execution") == "post_auction" else {}),
         "asset_types": s.meta.get("asset_types", ["stock"]),
         "timeframes": s.meta.get("timeframes", ["1d"]),
         "version": s.meta.get("version", "1.0.0"),
@@ -225,10 +242,12 @@ def _strategy_detail(
         # 风控字段与 stop_loss 同口径: 用户保存的 override 优先, 否则回退策略定义值。
         # 否则策略设置里保存的止盈/移动止损不会回显, 回测页也无法继承。
         "take_profit": overrides.get("take_profit", getattr(s, "take_profit", None)) if overrides else getattr(s, "take_profit", None),
+        "hold_limit_up": bool(overrides.get("hold_limit_up", getattr(s, "hold_limit_up", False))) if overrides else bool(getattr(s, "hold_limit_up", False)),
+        "take_profit_mode": (overrides.get("take_profit_mode", getattr(s, "take_profit_mode", "intraday")) if overrides else getattr(s, "take_profit_mode", "intraday")) or "intraday",
         "trailing_stop": overrides.get("trailing_stop", getattr(s, "trailing_stop", None)) if overrides else getattr(s, "trailing_stop", None),
         "trailing_take_profit_activate": overrides.get("trailing_take_profit_activate", getattr(s, "trailing_take_profit_activate", None)) if overrides else getattr(s, "trailing_take_profit_activate", None),
         "trailing_take_profit_drawdown": overrides.get("trailing_take_profit_drawdown", getattr(s, "trailing_take_profit_drawdown", None)) if overrides else getattr(s, "trailing_take_profit_drawdown", None),
-        "max_hold_days": overrides.get("max_hold_days", s.max_hold_days) if overrides else s.max_hold_days,
+        "max_hold_days": max_hold_days,
         "order_by": s.meta.get("order_by", "score"),
         "descending": s.meta.get("descending", True),
         "limit": s.meta.get("limit", 30),
@@ -482,6 +501,7 @@ def save_config(req: SaveConfigRequest, request: Request):
     data_dir = _data_dir(request)
 
     _validate_scoring_config(req.overrides)
+    _validate_change_params(strategy, req.overrides)
     _validate_overlay_filter(strategy, req.overrides)
     # 剥离与策略默认值相同的字段，只保存用户真正修改过的值
     overrides = _strip_defaults(req.strategy_id, req.overrides, engine)
@@ -504,6 +524,7 @@ def patch_config(req: SaveConfigRequest, request: Request):
     old_overlay = overrides.get("overlay_filter")
     overrides.update(req.overrides)
     _validate_scoring_config(overrides)
+    _validate_change_params(strategy, overrides)
     _validate_overlay_filter(strategy, overrides)
     strategy_config.save_override(
         data_dir,
@@ -526,6 +547,17 @@ def _overlay_changed(old, new) -> bool:
 # 叠加条件第一版只支持日线 polars_expr / matrix_native; composite 已有自身
 # 的叠加合并语义, minute 帧不带 enriched 列 (ext_*/因子列不可见)。
 _OVERLAY_UNSUPPORTED_BACKENDS = frozenset({"composite", "minute_filter"})
+
+
+def _validate_change_params(strategy, overrides: dict) -> None:
+    from app.strategy.field_units import validate_change_params
+
+    values = overrides.get("params")
+    if isinstance(values, dict):
+        try:
+            validate_change_params(strategy.meta, values)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 def _validate_overlay_filter(strategy, overrides: dict) -> None:
@@ -571,6 +603,11 @@ def _validate_scoring_config(overrides: dict) -> None:
             raise HTTPException(status_code=400, detail=f"评分因子 {invalid[0]} 的方向无效")
     if "scoring_replace" in overrides and not isinstance(overrides["scoring_replace"], bool):
         raise HTTPException(status_code=400, detail="scoring_replace 必须是布尔值")
+    if overrides.get("hold_limit_up") is not None and not isinstance(overrides["hold_limit_up"], bool):
+        raise HTTPException(status_code=400, detail="hold_limit_up 必须是布尔值")
+    tp_mode = overrides.get("take_profit_mode")
+    if tp_mode is not None and tp_mode not in ("intraday", "close"):
+        raise HTTPException(status_code=400, detail="take_profit_mode 仅支持 intraday / close")
 
 
 def _strip_defaults(strategy_id: str, overrides: dict, engine) -> dict:
@@ -863,6 +900,10 @@ def save_strategy_code_core(
     except ValueError:
         existing = None
 
+    from app.strategy_library import is_local
+
+    if existing is not None and is_local(existing.file_path):
+        raise ValueError("本机策略由外部目录维护，不能在这里修改源码")
     if not legacy_ai_path and req.mode == "create":
         if req.target_source == "ai" and not sid.startswith("ai_"):
             raise ValueError("AI 策略 ID 必须以 ai_ 开头")
@@ -968,7 +1009,11 @@ def get_strategy_source(strategy_id: str, request: Request):
     engine = _get_engine(request)
     s = _get_public_strategy(engine, strategy_id)
 
+    from app.strategy_library import is_local
+
     path = s.file_path
+    if is_local(path):
+        raise HTTPException(status_code=403, detail="本机策略由外部目录维护，不提供源码下载")
     if not path or not path.exists():
         raise HTTPException(status_code=404, detail="策略源文件不存在")
 

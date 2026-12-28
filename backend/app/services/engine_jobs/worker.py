@@ -1,9 +1,11 @@
 """Spawned node adapter. Calculation is delegated to the independent engines."""
 
 import os
+import sys
 import threading
 import time
 from contextlib import suppress
+from pathlib import Path
 
 import psutil
 from tivelo_contracts.errors import TiveloError
@@ -71,7 +73,12 @@ def worker_entry(task, events, cancel):
     started = time.monotonic()
     lock = None
     try:
-        store = JobStore(task["data_dir"])
+        data_dir = Path(task["data_dir"]).expanduser().resolve()
+        os.environ["DATA_DIR"] = str(data_dir)
+        cfg_mod = sys.modules.get("app.config")
+        if cfg_mod is not None and hasattr(cfg_mod, "settings"):
+            cfg_mod.settings.data_dir = data_dir
+        store = JobStore(data_dir)
         plan = store.plan(task["job_id"])
         _, attempt = store.current(task["job_id"], task["node_id"], task["token"])
         directory = store.attempt_directory(task["job_id"], task["node_id"], attempt["number"])
@@ -96,7 +103,7 @@ def worker_entry(task, events, cancel):
 
                 check_workspace(store)
                 custom_sources.load_all(include_plugins=False)
-                if source.kind != "tsp_minute" and source.expected_provider in ("fuyao", "tdxquant"):
+                if source.kind != "tsp_minute" and source.expected_provider == "fuyao":
                     from app.data_providers.custom.loader import load_bundled_manifest
 
                     load_bundled_manifest(source.expected_provider)

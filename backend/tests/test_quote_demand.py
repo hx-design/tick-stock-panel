@@ -13,7 +13,7 @@ def market(monkeypatch, tmp_path):
     monkeypatch.setattr(watchlist, "list_symbols", lambda: [
         {"symbol": "000985.SH"}, {"symbol": "159558.SZ"}, {"symbol": "600519.SH"},
     ])
-    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(preferences, "load", lambda: {"realtime_data_provider": "tickflow"})
     monkeypatch.setattr(preferences, "get_realtime_pull_stock", lambda: True)
     monkeypatch.setattr(preferences, "get_realtime_pull_etf", lambda: False)
     repo = SimpleNamespace(
@@ -32,6 +32,38 @@ def market(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("app.tickflow.client.get_paid_realtime_client", lambda: SimpleNamespace(quotes=quotes))
     return service, quotes, captured
+
+
+def test_switching_realtime_provider_starts_a_new_volume_baseline(market, monkeypatch):
+    service, quotes, _ = market
+    monkeypatch.setattr(service, "_is_continuous_trading", lambda: True)
+    monkeypatch.setattr(service, "_continuous_session_start_ms", lambda: 0)
+    times = iter((1000, 2000, 3000))
+    monkeypatch.setattr(
+        service, "_process_full_market_records",
+        lambda records, **kw: service._update_volume_delta(records, next(times)),
+    )
+    quotes.get_by_universes.return_value = [{"symbol": "600519.SH", "volume": 100}]
+    service._fetch_full_market_quotes()
+
+    volumes = iter((900, 910))
+    provider = SimpleNamespace(get_realtime=lambda: [{"symbol": "600519.SH", "volume": next(volumes)}])
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "custom")
+    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda *_: True)
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda *_: provider)
+    service._fetch_full_market_quotes()
+    assert service._volume_delta == {}
+    service._fetch_full_market_quotes()
+    assert service._volume_delta == {"600519.SH": (10, None)}
+
+
+def test_zero_price_in_snapshot_is_not_a_full_loss(market):
+    service, quotes, captured = market
+    quotes.get_by_universes.return_value = [{"symbol": "600519.SH", "last_price": 0, "prev_close": 10}]
+    service._fetch_full_market_quotes()
+    row = next(r for r in captured[0][0] if r["symbol"] == "600519.SH")
+    assert row["change_amount"] is None
+    assert row["change_pct"] is None
 
 
 def test_watchlist_indices_and_etfs_join_shared_poll_without_repulling_stock(market):
@@ -113,21 +145,22 @@ def test_custom_targeted_quotes_follow_asset_route_without_duplicate_stock_fetch
 
 def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market, monkeypatch):
     service, _, _ = market
-    # Exercise the real publication path, isolated from the market worker.
-    del service._process_full_market_records
+    # Remove the fixture's stub through monkeypatch so teardown can undo both operations.
+    monkeypatch.delattr(service, "_process_full_market_records")
     repo = service._repo
     writes = []
     repo.merge_live_daily_asset = lambda asset, frame: writes.append(("raw", asset))
     repo.flush_live_daily = Mock(side_effect=AssertionError("partial stock must merge"))
     repo.flush_live_daily_asset = Mock(side_effect=AssertionError("partial ETF must merge"))
-    monkeypatch.setattr(service, "_flush_live_enriched", lambda frame, extra, *, asset_type, merge=False: writes.append(("enriched", asset_type, merge)))
+    monkeypatch.setattr(service, "_flush_live_enriched", lambda frame, extra, *, asset_type, merge=False, persist=True: writes.append(("enriched", asset_type, merge, persist)))
     monkeypatch.setattr(service, "_broadcast_quote_updated", lambda: None)
     monkeypatch.setattr(service, "_update_volume_delta", lambda *a: None)
     monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda *a: None)
     rows = [{"symbol": s, "last_price": 10., "open": 10., "high": 11., "low": 9., "volume": 100.}
             for s in ["600519.SH", "159558.SZ"]]
     service._process_full_market_records(rows, t0=0., now_ts=0., partial_assets={"stock", "etf"})
-    assert writes == [("raw", "stock"), ("raw", "etf"), ("enriched", "stock", True), ("enriched", "etf", True)]
+    assert writes == [("enriched", "stock", True, False), ("enriched", "etf", True, False),
+                      ("raw", "etf"), ("raw", "stock")]
 
 
 def test_subscription_api_only_registers_and_validates_no_inline_fetch(market):

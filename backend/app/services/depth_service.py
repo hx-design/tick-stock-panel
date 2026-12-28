@@ -31,7 +31,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.data_providers.capability_set import Cap
+from app.data_providers.capability_set import Cap, capability_hint
 from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
@@ -205,7 +205,7 @@ class DepthService:
         返回 {"ok": bool, "count": int, "msg": str}
         """
         if not self._has_capability():
-            return {"ok": False, "count": 0, "msg": f"{self._capability_label()} 不可用"}
+            return {"ok": False, "count": 0, "msg": capability_hint(Cap.DEPTH5_BATCH)}
         try:
             self._fetch_and_seal(persist=True)  # 落盘, 刷新页面不丢
             with self._lock:
@@ -649,7 +649,7 @@ class DepthService:
     def _has_capability(self) -> bool:
         """五档能力是否可用 — 以【生效源】为准, 与取数路径 (_call_depth_batch) 同口径。
 
-        不能只看 TickFlow 档位: 五档路由到声明了 depth5 的插件 (如 tdxquant) 时,
+        不能只看 TickFlow 档位: 五档路由到声明了 depth5 的插件时,
         TickFlow 档位无关; 反之路由到 TickFlow 但档位不足时, 插件声明不该算数。
         本轮修复前此处只查 capset, 导致「五档已切到插件但启动补跑被跳过」。
         """

@@ -130,8 +130,9 @@ def _to_float(value) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -265,12 +266,12 @@ def _dump_date_range(path: Path) -> tuple[date | None, date | None]:
     return row["dmin"][0], row["dmax"][0]
 
 
-def _map_snapshot_row(row: dict, fetched_ms: int, *, volume_to_hand: bool = True) -> dict | None:
+def _map_snapshot_row(row: dict, fetched_ms: int) -> dict | None:
     """扶摇快照行 → 内部 realtime record。字段缺失时按依赖推导, 不伪造数据。
 
     实测字段(2026-08): high_price / low_price / prev_price;
     官方文档示例: highest_price / lowest_price / prev_close_price。两者都取。
-    volume_to_hand: A 股快照 volume 为股 → 手; 指数快照无此口径, 直接透传。
+    A 股与指数快照使用同一 PriceSnapshotItem，volume 均从股换算成手。
     """
     symbol = row.get("thscode")
     if not symbol:
@@ -283,9 +284,9 @@ def _map_snapshot_row(row: dict, fetched_ms: int, *, volume_to_hand: bool = True
     change_pct = pct / 100.0 if pct is not None else None
 
     change_amount = _to_float(row.get("price_change"))
-    if change_amount is None and last is not None and prev is not None:
+    if change_amount is None and last is not None and last > 0 and prev is not None and prev > 0:
         change_amount = last - prev
-    if change_pct is None and change_amount is not None and prev not in (None, 0):
+    if change_pct is None and change_amount is not None and prev is not None and prev > 0:
         # 与 quote_service 的推导同口径: 小数制, 不乘 100
         change_pct = change_amount / prev
 
@@ -299,7 +300,7 @@ def _map_snapshot_row(row: dict, fetched_ms: int, *, volume_to_hand: bool = True
         "open": _to_float(row.get("open_price")),
         "high": _to_float(_first(row, "high_price", "highest_price")),
         "low": _to_float(_first(row, "low_price", "lowest_price")),
-        "volume": math.floor(volume / 100.0) if (volume is not None and volume_to_hand) else volume,
+        "volume": math.floor(volume / 100.0) if volume is not None else None,
         "amount": _to_float(row.get("turnover")),
         "change_pct": change_pct,
         "change_amount": change_amount,
@@ -461,7 +462,7 @@ class FuyaoProvider:
         fetched_ms = server_ts or int(time.time() * 1000)
         records = []
         for row in rows:
-            rec = _map_snapshot_row(row, fetched_ms, volume_to_hand=False)
+            rec = _map_snapshot_row(row, fetched_ms)
             if rec is not None:
                 records.append(rec)
         logger.info("扶摇指数行情拉取完成: %d 条(请求 %d 只)", len(records), len(wanted))
@@ -521,6 +522,26 @@ class FuyaoProvider:
                 dump = self._daily10_for_window(start_d, end_d)
                 if _dump_covers(dump, start_d, end_d):
                     df = self._daily_from_dump(dump, symset, start_d, end_d)
+                    # A dump's date range does not prove per-symbol coverage.
+                    # Exact-day repair requests include known local records;
+                    # ask the historical API for omitted names before declaring
+                    # success. Empty groups remain empty (never fabricate bars).
+                    if start_d == end_d:
+                        present = set(df["symbol"].to_list()) if not df.is_empty() else set()
+                        missing = sorted(symset - present)
+                        frames = [df] if not df.is_empty() else []
+                        for offset in range(0, len(missing), _HIST_SYMBOL_BATCH):
+                            batch = missing[offset:offset + _HIST_SYMBOL_BATCH]
+                            rows = self._historical_batch_rows(batch, start_d, end_d)
+                            extra = normalize_daily(rows, source=self.name)
+                            if not extra.is_empty():
+                                extra = extra.filter((pl.col("date") == start_d) & pl.col("symbol").is_in(batch))
+                                if not extra.is_empty():
+                                    frames.append(extra)
+                        if frames:
+                            df = pl.concat(frames, how="diagonal_relaxed").unique(
+                                subset=["symbol", "date"], keep="last",
+                            )
                     if on_chunk_done:
                         on_chunk_done(1, 1)
                     if not df.is_empty():

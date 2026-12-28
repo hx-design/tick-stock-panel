@@ -1,8 +1,7 @@
 import type { AnnotationData } from '@/components/charts/ChartAnnotations'
 import type { KlineRow, LevelSeries } from '@/lib/api'
-import type { OHLC } from '@/lib/chart-types'
-import type { PlotSeries } from '@/lib/lightweight-model'
-import { validDailyRows } from '@/lib/lightweight-model'
+import { isCandleBullish, isFlatBearishCandle, type OHLC } from '@/lib/chart-types'
+import { CHART_COLORS, validDailyRows, type PlotSeries } from '@/lib/lightweight-model'
 
 /**
  * 个股分析「关键价位」图表的纯数据模型。
@@ -114,8 +113,8 @@ export interface AnalysisChartModel {
 }
 
 /** 价位唯一标识: 同类型同价格视为同一点位(用于联动高亮)。 */
-export function levelKey(type: string, value: number): string {
-  return `${type}-${value.toFixed(2)}`
+export function levelKey(type: string, value: number, precision = 2): string {
+  return `${type}-${value.toFixed(precision)}`
 }
 
 export function strengthColor(strength: string | undefined, base: string): string {
@@ -212,14 +211,17 @@ export function buildAnalysisChartModel(input: AnalysisChartInput): AnalysisChar
 
   const series: PlotSeries[] = [{
     id: 'price', type: 'Candlestick', pane: 0,
-    data: rows.map(row => ({ time: row.date, open: row.open, high: row.high, low: row.low, close: row.close })),
+    data: rows.map((row, index) => ({
+      time: row.date, open: row.open, high: row.high, low: row.low, close: row.close,
+      ...(isFlatBearishCandle(row, rows[index - 1]?.close) ? { color: CHART_COLORS.down, wickColor: CHART_COLORS.down } : {}),
+    })),
   }]
   series.push({
     id: 'volume', type: 'Volume', pane: 1, priceFormat: 'volume',
-    data: rows.map(row => ({
+    data: rows.map((row, index) => ({
       time: row.date,
       value: row.volume ?? 0,
-      color: row.close >= row.open ? VOL_UP : VOL_DOWN,
+      color: isCandleBullish(row, rows[index - 1]?.close) ? VOL_UP : VOL_DOWN,
     })),
   })
 
@@ -243,7 +245,7 @@ export function buildAnalysisChartModel(input: AnalysisChartInput): AnalysisChar
   const lines: NonNullable<AnnotationData['priceLines']> = []
   const hoveredLines: NonNullable<AnnotationData['priceLines']> = []
   for (const line of horizontal) {
-    const key = levelKey(line.type, line.value)
+    const key = levelKey(line.type, line.value, precision)
     const hit = hoveredKey === key
     const entry = {
       value: line.value,
@@ -297,12 +299,12 @@ export function buildAnalysisChartModel(input: AnalysisChartInput): AnalysisChar
   }
 
   const hoverKeys = new Set<string>()
-  for (const line of horizontal) hoverKeys.add(levelKey(line.type, line.value))
+  for (const line of horizontal) hoverKeys.add(levelKey(line.type, line.value, precision))
   for (const curve of hitCurves) hoverKeys.add(curve.key)
 
   return {
     rows, dates, dateIndex, series, annotations, hoverKeys,
-    hitLines: horizontal.map(line => ({ key: levelKey(line.type, line.value), value: line.value })),
+    hitLines: horizontal.map(line => ({ key: levelKey(line.type, line.value, precision), value: line.value })),
     hitCurves,
   }
 }

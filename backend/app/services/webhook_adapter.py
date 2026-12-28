@@ -181,7 +181,8 @@ def send_feishu(webhook_url: str, title: str, body: str, secret: str = "", max_a
 
 
 def send_feishu_card(
-    webhook_url: str, title: str, subtitle: str, body_md: str, secret: str = "", *, tail_md: str = "",
+    webhook_url: str, title: str, subtitle: str, body_md: str, secret: str = "", *,
+    tail_md: str = "", max_attempts: int = _FEISHU_MAX_ATTEMPTS,
 ) -> bool:
     """推送一条 interactive 卡片消息到飞书群推送 Webhook —— 用 lark_md 渲染完整 markdown 报告。
 
@@ -195,6 +196,7 @@ def send_feishu_card(
         body_md:     卡片正文 markdown (报告全文)
         secret:      签名密钥 (启用签名校验时必填)
         tail_md:     需与正文同卡显示的末节
+        max_attempts: 发送尝试次数，限定发送时间的任务可设为 1。
 
     Returns:
         True=成功送达, False=失败或 URL 非法。
@@ -217,17 +219,15 @@ def send_feishu_card(
             "tag": "lark_md", "content": _truncate_to_bytes(tail_md, 8000, "\n…详见 TSP 复盘归档。"),
         }}])
 
-    payload: dict = {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "title": {"tag": "plain_text", "content": title},
-                "template": "blue",
-            },
-            "elements": elements,
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": "blue",
         },
+        "elements": elements,
     }
+    payload = {"msg_type": "interactive", "card": card}
     body_md = body_md.strip()
     lo, hi = 0, len(body_md)
     while lo < hi:
@@ -239,10 +239,16 @@ def send_feishu_card(
         else:
             hi = limit - 1
     body["content"] = body_md[:lo] + ("\n…详见 TSP 复盘归档。" if lo < len(body_md) else "")
-    # 2026-12-16 15:41 复盘卡投递失败根因: tail_md 分支曾固定 max_attempts=1,
-    # DNS 瞬时解析失败零重试直接丢卡。复盘卡与普通告警同走全量退避重试;
-    # 超时后重复投递的代价 (群内可能双卡) 远小于整卡丢失。
-    return _post_feishu(webhook_url, payload, secret)
+    return send_feishu_interactive(webhook_url, card, secret, max_attempts=max_attempts)
+
+
+def send_feishu_interactive(
+    webhook_url: str, card: dict, secret: str = "", *, max_attempts: int = _FEISHU_MAX_ATTEMPTS,
+) -> bool:
+    """Send a structured card using the same webhook and retry handling as text."""
+    if not is_valid_feishu_url(webhook_url):
+        return False
+    return _post_feishu(webhook_url, {"msg_type": "interactive", "card": card}, secret, max_attempts)
 
 
 # ================================================================

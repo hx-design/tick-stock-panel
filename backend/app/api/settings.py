@@ -11,11 +11,12 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app import secrets_store
 from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
+from app.services import screener_column_profiles
 from app.services.preferences import STOCK_PREVIEW_DAILY_BARS_MAX
 from app.services.stock_info_bar import StockInfoBarLayout
 from app.tickflow import client as tf_client
@@ -460,8 +461,8 @@ def clear_ai_settings() -> dict:
 async def list_sponsor_models() -> dict:
     """代理获取赞助商(RunningHub)的模型列表。
 
-    其网关按 Origin 头过滤: 浏览器跨域请求只会拿到国产模型子集,
-    服务端请求无 Origin 头可取全量, 故由后端代理转发。
+    仅在用户请求时读取。使用不透明来源，避免外发工作台所在内网地址。
+    上游未返回的条目不补查。
 
     /v1/models 除 id 外还携带 pricing (discountRate/分层单价) 与
     context_length; 精简为 items 下发供前端展示折扣徽章与价格,
@@ -470,12 +471,12 @@ async def list_sponsor_models() -> dict:
     import httpx
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(timeout=15, headers={"Origin": "null"}) as client:
             res = await client.get("https://llm.runninghub.ai/v1/models")
             res.raise_for_status()
             data = res.json()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"获取模型列表失败: {exc}") from exc
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=502, detail="获取模型列表失败，请核对服务可用范围") from None
 
     def _amount(pricing: dict, dim: str) -> float | None:
         value = (pricing.get(dim) or {}).get("amount")
@@ -692,8 +693,10 @@ def get_preferences() -> dict:
         "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
         "system_notify_enabled": preferences.get_system_notify_enabled(),
         "paper_webhook_enabled": preferences.get_paper_webhook_enabled(),
+        "paper_webhook_channels": preferences.get_paper_webhook_channels(),
         "feishu_webhook_url": preferences.get_feishu_webhook_url(),
         "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
+        "feishu_webhooks": preferences.get_feishu_webhooks(),
         "wecom_webhook_url": preferences.get_wecom_webhook_url(),
         "custom_webhook_url": preferences.get_custom_webhook_url(),
         "custom_webhook_secret_set": bool(secrets_store.get_custom_webhook_secret()),
@@ -706,6 +709,8 @@ def get_preferences() -> dict:
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
         "stock_preview_daily_bars": preferences.get_stock_preview_daily_bars(),
+        "stock_preview_prefetch": preferences.get_stock_preview_prefetch(),
+        "stock_preview_periods": preferences.get_stock_preview_periods(),
         "stock_info_bar_layout": preferences.load().get("stock_info_bar_layout"),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
         "monitor_ext_fields": preferences.get_monitor_ext_fields(),
@@ -716,6 +721,7 @@ def get_preferences() -> dict:
         "screener_auto_run": preferences.get_screener_auto_run(),
         "assistant_auto_approve_actions": preferences.get_assistant_auto_approve_actions(),
         "assistant_mask_enabled": preferences.get_assistant_mask_enabled(),
+        "index_intraday_equal_weight_enabled": preferences.get_index_intraday_equal_weight_enabled(),
         "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
         "depth_polling_interval": preferences.get_depth_polling_interval(),
         "depth_finalize_time": preferences.get_depth_finalize_time(),
@@ -1127,17 +1133,49 @@ def get_screener_result_columns() -> dict:
     return {"columns": cols}
 
 
+@router.get("/preferences/screener-column-profiles")
+def get_screener_column_profiles() -> dict:
+    return screener_column_profiles.read()
+
+
+@router.put("/preferences/screener-column-profiles")
+def update_screener_column_profiles(req: screener_column_profiles.ColumnProfiles) -> dict:
+    try:
+        return {"revision": screener_column_profiles.write(req)}
+    except screener_column_profiles.StaleProfilesError as exc:
+        raise HTTPException(409, "列方案已在其他页面更新，请重新加载后再编辑。") from exc
+
+
 class StockPreviewPrefsIn(BaseModel):
-    stock_preview_daily_bars: int = Field(strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX)
+    stock_preview_prefetch: bool | None = Field(default=None, strict=True)
+    stock_preview_daily_bars: int | None = Field(
+        default=None, strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX
+    )
+    stock_preview_periods: dict | None = None
 
 
 @router.put("/preferences/stock-preview")
 def update_stock_preview_preferences(req: StockPreviewPrefsIn) -> dict:
-    """保存个股详情的日 K 首屏根数。"""
+    """保存个股详情默认配置（日 K 首屏根数、邻股预加载与周期配置）。"""
     from app.services import preferences
 
-    updates = req.model_dump()
-    preferences.save(updates)
+    updates: dict = {}
+    if req.stock_preview_daily_bars is not None:
+        updates["stock_preview_daily_bars"] = req.stock_preview_daily_bars
+    if req.stock_preview_prefetch is not None:
+        updates["stock_preview_prefetch"] = req.stock_preview_prefetch
+    with preferences.mutation():
+        if req.stock_preview_periods is not None:
+            periods = req.stock_preview_periods
+            if periods and periods.keys() <= preferences.STOCK_PREVIEW_SIDE_PANEL_FIELDS:
+                periods = {**preferences.get_stock_preview_periods(), **periods}
+            try:
+                updates["stock_preview_periods"] = preferences.validate_stock_preview_periods(periods)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not updates:
+            raise HTTPException(status_code=422, detail="至少需要提供一项个股详情配置")
+        preferences.save(updates)
     return updates
 
 
@@ -1310,15 +1348,16 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
                         "也可到 数据→修正数据 手动执行"
                     ))
 
-    preferences.save({"realtime_quotes_enabled": req.realtime_quotes_enabled})
-    if qs:
-        if req.realtime_quotes_enabled:
-            qs.enable()
-        else:
-            qs.disable()
-    _sync_depth_polling(req.realtime_quotes_enabled)
+    enabled = req.realtime_quotes_enabled
+    # 完整性检查期间数据源可能被切换或卸载，最终以服务启动结果为准。
+    if enabled and qs and qs.enable() is False:
+        enabled = allowed = False
+    if qs and not enabled:
+        qs.disable()
+    preferences.save({"realtime_quotes_enabled": enabled})
+    _sync_depth_polling(enabled)
 
-    return {"realtime_quotes_enabled": req.realtime_quotes_enabled, "realtime_allowed": allowed}
+    return {"realtime_quotes_enabled": enabled, "realtime_allowed": allowed}
 
 
 @router.put("/preferences/realtime-quote-scope")
@@ -1449,6 +1488,19 @@ def update_pipeline_regime_enabled(req: PipelineRegimeEnabledIn) -> dict:
     return {"pipeline_regime_enabled": preferences.get_pipeline_regime_enabled()}
 
 
+class IndexIntradayEqualWeightIn(BaseModel):
+    """是否开启侧栏指数分时等权黄线计算。"""
+    index_intraday_equal_weight_enabled: bool
+
+
+@router.put("/preferences/index-intraday-equal-weight")
+def update_index_intraday_equal_weight(req: IndexIntradayEqualWeightIn) -> dict:
+    """更新侧栏指数分时等权黄线计算开关。"""
+    from app.services import preferences
+    preferences.save({"index_intraday_equal_weight_enabled": bool(req.index_intraday_equal_weight_enabled)})
+    return {"index_intraday_equal_weight_enabled": preferences.get_index_intraday_equal_weight_enabled()}
+
+
 class RegimeBatchParamsIn(BaseModel):
     """regime 全量回填分批参数(控制内存峰值)。"""
     batch_days: int | None = None
@@ -1565,18 +1617,27 @@ class SystemNotifyPrefsIn(BaseModel):
 
 class PaperWebhookPrefsIn(BaseModel):
     enabled: bool
+    channels: list[str] | None = None
 
 
 @router.put("/preferences/paper-webhook")
 def update_paper_webhook(req: PaperWebhookPrefsIn) -> dict:
-    """模拟盘成交推送开关 — 只影响模拟盘成交的 Webhook, 不动监控规则与竞价推送。
+    """模拟盘成交推送开关与渠道多选 — 只影响模拟盘成交的 Webhook, 不动监控规则与竞价推送。
 
-    模拟盘成交不经规则的 webhook_channels 勾选 (成交事件没有规则载体), 只要配了
-    地址就投递。自动跟单频繁时容易把策略告警刷掉, 因此单独给一个开关。
+    兼容老调用方只传 {"enabled": bool}; 传入 channels 时同步保存多选渠道 (支持多个飞书)。
     """
     from app.services import preferences
+
     saved = preferences.set_paper_webhook_enabled(req.enabled)
-    return {"paper_webhook_enabled": saved}
+    saved_channels = (
+        preferences.set_paper_webhook_channels(req.channels)
+        if req.channels is not None
+        else preferences.get_paper_webhook_channels()
+    )
+    return {
+        "paper_webhook_enabled": saved,
+        "paper_webhook_channels": saved_channels,
+    }
 
 
 @router.put("/preferences/system-notify")
@@ -1596,9 +1657,20 @@ class FeishuWebhookPrefsIn(BaseModel):
     secret: str = ""
 
 
+class FeishuWebhookItemIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    url: str = ""
+    secret: str = ""
+
+
+class FeishuWebhooksPrefsIn(BaseModel):
+    items: list[FeishuWebhookItemIn]
+
+
 @router.put("/preferences/feishu-webhook")
 def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
-    """飞书 Webhook 地址 + 签名密钥 — 全局一处配置, 所有启用推送的监控规则共用。
+    """默认飞书 Webhook 地址 + 签名密钥 (兼容旧接口, 对应 id='feishu' 通道)。
 
     - url: 传入空串表示清空配置; 非空则需为合法的飞书自定义机器人地址。
     - secret: 机器人启用了「签名校验」时填密钥, 留空表示不验签。
@@ -1614,7 +1686,46 @@ def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
         )
     saved_url = preferences.set_feishu_webhook_url(url)
     saved_secret = preferences.set_feishu_webhook_secret((req.secret or "").strip())
-    return {"feishu_webhook_url": saved_url, "feishu_webhook_secret": saved_secret}
+    return {
+        "feishu_webhook_url": saved_url,
+        "feishu_webhook_secret": saved_secret,
+        "feishu_webhooks": preferences.get_feishu_webhooks(),
+    }
+
+
+@router.put("/preferences/feishu-webhooks")
+def update_feishu_webhooks(req: FeishuWebhooksPrefsIn) -> dict:
+    """保存全部飞书 Webhook 通道列表 (支持多个飞书群, 每条可独立改名/配密钥)。"""
+    from app.services import preferences, webhook_adapter
+
+    raw_items: list[dict] = []
+    for idx, item in enumerate(req.items):
+        url = (item.url or "").strip()
+        if url and not webhook_adapter.is_valid_feishu_url(url):
+            label = (item.name or "").strip() or f"第 {idx + 1} 个飞书"
+            raise HTTPException(
+                status_code=400,
+                detail=f"「{label}」Webhook 地址非法, 需为飞书自定义机器人地址 "
+                       "(https://open.feishu.cn/open-apis/bot/v2/hook/...)",
+            )
+        raw_items.append({
+            "id": (item.id or "").strip(),
+            "name": (item.name or "").strip(),
+            "url": url,
+            "secret": (item.secret or "").strip(),
+        })
+    try:
+        saved = preferences.set_feishu_webhooks(raw_items)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "feishu_webhooks": saved,
+        "feishu_webhook_url": preferences.get_feishu_webhook_url(),
+        "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
+        "webhook_default_channels": preferences.get_webhook_default_channels(),
+        "review_push_channels": preferences.get_review_push_channels(),
+        "paper_webhook_channels": preferences.get_paper_webhook_channels(),
+    }
 
 
 class WecomWebhookPrefsIn(BaseModel):
@@ -1722,7 +1833,16 @@ def update_email_smtp(req: EmailSmtpPrefsIn) -> dict:
 
 
 class WebhookTestIn(BaseModel):
-    channel: Literal["feishu", "wecom", "custom", "email"]
+    channel: str
+
+    @field_validator("channel")
+    @classmethod
+    def _validate_channel(cls, value: str) -> str:
+        from app.services import preferences
+
+        if not preferences.is_valid_push_channel(value):
+            raise ValueError(f"unsupported webhook channel: {value}")
+        return value
 
 
 @router.post("/preferences/webhook-test")
@@ -1738,15 +1858,20 @@ def test_webhook(req: WebhookTestIn) -> dict:
     title = "Tick Stock Panel 推送测试"
     body = "如果你看到这条消息，说明推送配置正确 🎉"
 
-    if req.channel == "feishu":
-        url = preferences.get_feishu_webhook_url()
+    if preferences.is_feishu_channel(req.channel):
+        target = preferences.get_feishu_webhook(req.channel)
+        if target is None:
+            return {"ok": False, "detail": "未找到该飞书通道，请先保存配置"}
+        url = target.get("url", "")
         if not url:
-            return {"ok": False, "detail": "尚未配置飞书 Webhook，请先保存"}
+            return {"ok": False, "detail": f"尚未配置「{target.get('name') or '飞书'}」Webhook，请先保存"}
         if not webhook_adapter.is_valid_feishu_url(url):
-            return {"ok": False, "detail": "已保存的飞书 Webhook 地址非法，请重新保存"}
-        secret = preferences.get_feishu_webhook_secret()
+            return {"ok": False, "detail": f"已保存的「{target.get('name') or '飞书'}」Webhook 地址非法，请重新保存"}
+        secret = target.get("secret", "")
+        target_name = target.get("name", "")
+        test_body = body if target_name in ("", "飞书") else f"通道：{target_name}\n{body}"
         # 诊断用途单次尝试: 失败即返回, 不等生产退避重试 (~17s)
-        ok = webhook_adapter.send_feishu(url, title, body, secret, max_attempts=1)
+        ok = webhook_adapter.send_feishu(url, title, test_body, secret, max_attempts=1)
     elif req.channel == "wecom":
         url = preferences.get_wecom_webhook_url()
         if not url:
@@ -2263,7 +2388,7 @@ def update_limit_ladder_monitor(req: LimitLadderMonitorIn, request: Request) -> 
 
 @router.post("/preferences/limit-ladder-monitor/run")
 def run_limit_ladder_fix(request: Request) -> dict:
-    """立即手动修正一次真假板(拉取五档盘口 + 更新缓存)。需 Pro+。"""
+    """立即手动修正一次真假板并更新缓存。需要批量五档盘口数据。"""
     from app.data_providers.capability_set import Cap
     capset = request.app.state.capabilities
     capset.require(Cap.DEPTH5_BATCH)  # 无能力抛 CapabilityDenied(403)
@@ -2285,7 +2410,7 @@ class DepthPollingIntervalIn(BaseModel):
 
 @router.put("/preferences/depth-polling-interval")
 def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request) -> dict:
-    """保存五档盘口盘中轮询间隔(秒)。需 Pro+。"""
+    """保存五档盘口盘中轮询间隔(秒)。需要批量五档盘口数据。"""
     from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
@@ -2301,7 +2426,7 @@ class DepthFinalizeTimeIn(BaseModel):
 
 @router.put("/preferences/depth-finalize-time")
 def update_depth_finalize_time(req: DepthFinalizeTimeIn, request: Request) -> dict:
-    """保存盘后 sealed 定版时间(范围15:01~18:00)并立即 reschedule。需 Pro+。"""
+    """保存盘后 sealed 定版时间(范围15:01~18:00)并立即 reschedule。需要批量五档盘口数据。"""
     from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
@@ -2431,6 +2556,7 @@ def update_market_recap_prompt(req: MarketRecapPromptIn) -> dict:
 class ApiTokenCreateIn(BaseModel):
     name: str
     scopes: list[str]
+    local_mcp: bool = False
 
 
 @router.get("/api-tokens", dependencies=_MANAGE)
@@ -2446,7 +2572,9 @@ def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
     from app.services import api_tokens as svc
 
     try:
-        record, plaintext = svc.create_token(request.app.state.repo.store.data_dir, body.name, body.scopes)
+        record, plaintext = svc.create_token(
+            request.app.state.repo.store.data_dir, body.name, body.scopes, local_mcp=body.local_mcp,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"token": record, "plaintext": plaintext}
@@ -2551,3 +2679,229 @@ def sound_packs_file(name: str, request: Request) -> FileResponse:
         raise HTTPException(status_code=404, detail=f"语音包 '{name}' 不存在")
     media_type = _SOUND_PACK_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
     return FileResponse(path, media_type=media_type)
+
+
+# ================================================================
+# 数据存储目录管理 — 查看 / 预检 / 离线迁移绑定 / 旧备份清理
+# ================================================================
+class DataDirPreflightIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_dir: str
+    mode: Literal["migrate", "rebind"] = "migrate"
+    auto_append_subdir: bool = True
+
+
+class DataDirApplyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_dir: str
+    mode: Literal["migrate", "rebind"] = "migrate"
+    auto_append_subdir: bool = True
+    confirmed_warnings: list[str] = Field(default_factory=list)
+
+
+class DataDirCleanupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["delete", "dismiss"]
+    ticket: str = Field(min_length=32, max_length=32)
+
+
+def _logical_data_dir(request: Request) -> Path:
+    """Resolve the logical data root (unwrapping desktop managed workspace slots)."""
+    from app.desktop_engines.workspaces import logical_root
+
+    return logical_root(Path(request.app.state.repo.store.data_dir))
+
+
+@router.get("/data-dir", dependencies=_MANAGE)
+def get_data_dir_status(request: Request) -> dict:
+    """返回当前生效的数据目录、配置来源、体积、磁盘空间与旧目录清理状态。"""
+    import shutil
+
+    from app.config import data_dir_source_info
+    from app.services.data_dir_migration import scan_data_dir_size
+
+    data_dir = _logical_data_dir(request)
+    info = data_dir_source_info()
+    source_stats = scan_data_dir_size(data_dir)
+    disk_stats: dict[str, int | None] = {"free_bytes": None, "total_bytes": None}
+    try:
+        usage = shutil.disk_usage(data_dir)
+        disk_stats = {"free_bytes": usage.free, "total_bytes": usage.total}
+    except OSError:
+        pass
+
+    previous_stats = None
+    prev_raw = info.get("previous_data_dir")
+    if info.get("previous_cleanup_pending") and isinstance(prev_raw, str):
+        prev_path = Path(prev_raw)
+        if prev_path.is_dir() and not prev_path.is_symlink():
+            previous_stats = scan_data_dir_size(prev_path)
+
+    return {
+        "data_dir": str(data_dir),
+        **info,
+        "source_stats": source_stats,
+        "disk_stats": disk_stats,
+        "previous_dir_stats": previous_stats,
+    }
+
+
+@router.post("/data-dir/preflight", dependencies=_MANAGE)
+def preflight_data_dir(body: DataDirPreflightIn, request: Request) -> dict:
+    """对目标数据目录执行全面只读预检（路径、权限、SQLite 锁、空间、运行中任务）。"""
+    from app.config import data_dir_source_info
+    from app.services.data_dir_migration import collect_active_tasks, preflight_data_dir_change
+
+    data_dir = _logical_data_dir(request)
+    info = data_dir_source_info()
+    tasks = collect_active_tasks(request.app.state)
+    default_dir = Path(str(info["default_data_dir"]))
+    return preflight_data_dir_change(
+        data_dir,
+        body.target_dir,
+        mode=body.mode,
+        active_tasks=tasks,
+        auto_append_subdir=body.auto_append_subdir,
+        default_data_dir=default_dir,
+    )
+
+
+@router.post("/data-dir/apply", dependencies=_MANAGE)
+def apply_data_dir_change(body: DataDirApplyIn, request: Request) -> dict:
+    """提交数据目录迁移或绑定（桌面端触发停服离线迁移/重启；源码模式更新 .env）。"""
+    import uuid
+
+    from app.config import _ENV_FILE, data_dir_source_info
+    from app.desktop import request_desktop_restart
+    from app.services.data_dir_migration import (
+        _update_dotenv_data_dir,
+        collect_active_tasks,
+        preflight_data_dir_change,
+    )
+    from app.services.storage_bootstrap import (
+        StorageBootstrapError,
+        set_direct_binding,
+        set_pending_migration,
+    )
+
+    info = data_dir_source_info()
+    deployment_mode = str(info["deployment_mode"])
+    if deployment_mode == "docker":
+        raise HTTPException(
+            status_code=409,
+            detail="Docker 部署请在宿主机 .env 设置 HOST_DATA_DIR 并重建容器，不支持在页面内切换容器目录",
+        )
+    if info.get("env_overridden"):
+        raise HTTPException(
+            status_code=409,
+            detail="当前数据目录由进程环境变量 DATA_DIR 强制指定，请先修改启动环境后再切换",
+        )
+
+    data_dir = _logical_data_dir(request)
+    tasks = collect_active_tasks(request.app.state)
+    preflight = preflight_data_dir_change(
+        data_dir,
+        body.target_dir,
+        mode=body.mode,
+        active_tasks=tasks,
+        auto_append_subdir=body.auto_append_subdir,
+        default_data_dir=Path(str(info["default_data_dir"])),
+    )
+    if not preflight["ok"]:
+        first_err = preflight["errors"][0]["message"] if preflight["errors"] else "目录预检未通过"
+        raise HTTPException(status_code=400, detail=first_err)
+
+    unconfirmed = [
+        w["code"]
+        for w in preflight.get("warnings", [])
+        if w["code"] not in set(body.confirmed_warnings)
+    ]
+    if unconfirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="请先确认所有风险提示后再提交更改",
+        )
+
+    resolved_target = Path(preflight["resolved_target"])
+
+    if deployment_mode == "source":
+        if body.mode == "migrate":
+            cmd = f'uv run python -m app.services.data_dir_migration --to "{resolved_target}" --update-env'
+            raise HTTPException(
+                status_code=409,
+                detail=f"源码模式请先停止运行中的服务，再在 backend 目录执行离线迁移命令：{cmd}",
+            )
+        try:
+            _update_dotenv_data_dir(_ENV_FILE, resolved_target)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail=f"写入 .env 失败：{exc}") from exc
+        return {
+            "ok": True,
+            "action": "dotenv_updated",
+            "target": str(resolved_target),
+            "restarting": False,
+            "message": f"已将 DATA_DIR={resolved_target} 写入 .env，重启后端服务后生效。",
+        }
+
+    # Frozen desktop mode
+    try:
+        if body.mode == "rebind":
+            set_direct_binding(resolved_target, previous=data_dir)
+            restarting = request_desktop_restart("relaunch")
+            return {
+                "ok": True,
+                "action": "rebind",
+                "target": str(resolved_target),
+                "restarting": restarting,
+                "message": (
+                    "已绑定新数据目录，正在重启桌面应用…"
+                    if restarting
+                    else "已绑定新数据目录，请手动重启桌面应用生效。"
+                ),
+            }
+
+        mig_id = f"mig_{uuid.uuid4().hex[:12]}"
+        set_pending_migration(
+            migration_id=mig_id,
+            mode="migrate",
+            source=data_dir,
+            target=resolved_target,
+            state="requested",
+        )
+        restarting = request_desktop_restart("migrate")
+        return {
+            "ok": True,
+            "action": "migrate",
+            "migration_id": mig_id,
+            "target": str(resolved_target),
+            "restarting": restarting,
+            "message": (
+                "正在优雅停服并切入离线迁移窗口，请勿拔出目标硬盘…"
+                if restarting
+                else "迁移计划已保存，请退出并重新打开桌面应用以开始离线迁移。"
+            ),
+        }
+    except (StorageBootstrapError, OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/data-dir/cleanup-previous", dependencies=_MANAGE)
+def cleanup_previous_data_directory(body: DataDirCleanupIn, request: Request) -> dict:
+    """迁移完成后清理旧目录备份，或隐藏提示保留备份。"""
+    import sqlite3
+
+    from app.services.data_dir_migration import DataDirMigrationError, cleanup_previous_data_dir
+    from app.services.storage_bootstrap import StorageBootstrapError
+
+    data_dir = _logical_data_dir(request)
+    try:
+        return cleanup_previous_data_dir(
+            active_data_dir=data_dir,
+            ticket=body.ticket,
+            dismiss_only=(body.action == "dismiss"),
+        )
+    except (DataDirMigrationError, StorageBootstrapError, OSError, ValueError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

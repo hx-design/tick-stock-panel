@@ -5,17 +5,15 @@
 架构:
   - 后台线程轮询 TickFlow get_by_universes(["CN_Equity_A", "CN_ETF"]) + 核心指数按码拉取
     (自定义源走 provider.get_realtime() + 可选 get_realtime_indices() 指数补充)
-  - 拉取行情 → 写 kline_daily (不复权) + 增量计算 enriched → 写盘 + 更新缓存
+  - 拉取行情 → 更新盘中缓存和指标 → 定时发布日 K 与 enriched 到磁盘
   - _enriched_cache 是唯一的盘中数据源 (OHLCV + 全套技术指标)
   - _live_agg_cache 是递推状态 (只加载一次, 盘中不变)
 
 数据流 (每轮 ~15s):
   1. API 拉取 → raw_records (临时变量)
-  2. raw_records → 写 kline_daily (不复权原始价格)
-  3. raw_records → 更新 _enriched_cache 的 OHLCV
-  4. 增量计算 enriched 指标 (~50ms)
-  5. 写 kline_daily_enriched + 替换 _enriched_cache
-  6. 通知 SSE
+  2. raw_records → 保留待落盘的原始日 K
+  3. 增量计算 enriched 指标并更新 _enriched_cache
+  4. 到达写盘间隔或定版时发布待写分区，随后通知 SSE
 
 生命周期:
   - 服务启动时读取 preferences，若 enabled 则自动启动线程
@@ -26,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -33,15 +32,21 @@ from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import polars as pl
 
+from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, FeishuCardContext
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
+
+if TYPE_CHECKING:
+    from app.extensions.contracts import FeishuCardFormatter
+    from app.extensions.registry import RegisteredImplementation
 
 # 告警来源 → 中文标签 (webhook 标题 / 系统通知标题共用)
 SOURCE_LABELS = {
@@ -59,6 +64,8 @@ _FINAL_CONFIRM_SLACK_MS = 5_000
 # 由管道按官方日线值级校正 —— 避免定版重试与权威重建互相覆盖。
 _FINAL_BOUNDARY = {"morning_final": dt_time(11, 30), "close_final": dt_time(15, 0)}
 _FINAL_DEADLINE = {"morning_final": dt_time(12, 10), "close_final": dt_time(15, 30)}
+_DISK_FLUSH_INTERVAL_S = 60.0
+_ENRICHED_WARMUP_RETRY_S = 60.0
 
 
 def _body_with_quote(body: str, ev: dict) -> str:
@@ -78,7 +85,7 @@ logger = logging.getLogger(__name__)
 # send_feishu 内置重试(最坏 ~3×5s 超时 + 退避), 若在 _poll_loop 上同步投递,
 # webhook 慢/宕机会逐条累加, 拖垮整条实时行情+告警轮询。这里 fire-and-forget,
 # 失败由 webhook_adapter 记 WARNING(可见), 但绝不阻塞热路径。
-_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu-webhook")
+_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-webhook")
 
 # 系统通知投递专用单线程池 —— 同因隔离。notify_adapter 底层是 subprocess
 # (osascript/notify-send, 每条最长 5s 超时), 在 _poll_loop 上同步逐条执行的话,
@@ -94,6 +101,29 @@ def shutdown_delivery_executors() -> None:
     """
     _WEBHOOK_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _SYSNOTIFY_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
+def _deliver_feishu_alert(
+    url: str, title: str, body: str, secret: str, event: dict, context: FeishuCardContext,
+    formatters: tuple[RegisteredImplementation[FeishuCardFormatter], ...],
+) -> None:
+    from copy import deepcopy
+
+    from app.services import webhook_adapter
+
+    for registered in formatters:
+        try:
+            card = registered.implementation.format_card(deepcopy(event), context)
+            if card is None:
+                continue
+            if not isinstance(card, dict) or not card:
+                raise TypeError("Feishu card formatter must return a non-empty dict or None")
+        except Exception as exc:  # noqa: BLE001 — a failed extension must not block delivery
+            logger.warning("Feishu card formatter failed %s: %s", registered.implementation_id, exc)
+            continue
+        webhook_adapter.send_feishu_interactive(url, card, secret)
+        return
+    webhook_adapter.send_feishu(url, title, body, secret)
 
 
 def _deliver_system_notify(title: str, body: str) -> None:
@@ -302,6 +332,9 @@ class QuoteService:
         # 与 _enabled 不同 — pause 不改 preferences、不 stop 线程, 仅让轮询循环跳过取数;
         # 进程重启后 _paused 归零, 从 preferences 恢复真实开关态, 无"假关闭"副作用。
         self._paused = False
+        self._pause_depth = 0
+        self._pending_live_writes: dict[tuple[date, str, bool], tuple[pl.DataFrame, bool]] = {}
+        self._last_disk_flush_at: float | None = None
         self._interval = self.DEFAULT_INTERVAL
         self._thread: threading.Thread | None = None
         self._repo = None          # 延迟注入, 避免循环导入
@@ -343,14 +376,16 @@ class QuoteService:
         # 轮询放量 (volume_delta 规则): 上一轮全市场股票快照的 (累计成交量[手], 累计成交额[元])。
         # 每轮全量快照后更新 (含非连续竞价时段, 保证 13:00 恢复时 prev 是 12:59
         # 而非 11:30); 跨交易日清空; cur < prev (数据源重置) 时丢弃该轮差值。
-        self._prev_stock_volume: dict[str, tuple[float, float]] | None = None
+        self._prev_stock_volume: dict[str, tuple[float, float | None]] | None = None
+        self._prev_volume_provider: str | None = None
         self._prev_volume_fetched_at: float | None = None   # epoch 毫秒
         self._prev_volume_date: date | None = None
         # 最近一轮的有效差值 (vol_delta[手], amt_delta[元]) - 仅连续竞价时段内、
         # prev 不早于本时段开盘时计算
-        self._volume_delta: dict[str, tuple[float, float]] = {}
+        self._volume_delta: dict[str, tuple[float, float | None]] = {}
         self._volume_delta_span_s: float = 0.0
         self._etf_history_cache: tuple[tuple, pl.DataFrame] | None = None
+        self._index_history_cache: tuple[tuple, pl.DataFrame] | None = None
         from app.services.quote_demand import QuoteDemand
         self._quote_demand = QuoteDemand()
 
@@ -384,20 +419,25 @@ class QuoteService:
             self._thread = None
         if thread:
             thread.join(timeout=10)
+        if self._fetch_lock.acquire(timeout=10):
+            try:
+                self._prev_stock_volume = None
+                self._flush_pending_to_disk(force=True)
+            finally:
+                self._fetch_lock.release()
+        else:
+            logger.warning("行情服务停止时取数仍在执行，等待该轮结束后落盘")
         self._etf_history_cache = None
+        self._index_history_cache = None
         # 此处不持久化关闭: lifespan shutdown (容器停止/重启) 也调用 stop,
         # 持久化 False 会让每次重启后实时行情都变关闭、需手动再开。
         # 持久化语义归 disable() (用户主动关闭)。
         logger.info("行情服务已停止")
 
     def enable(self) -> bool:
-        """开启自动行情 (不立即启动线程，等下一个交易时段)。
-
-        none 档无实时行情权限,拒绝开启并返回 False;
-        free 档开启自选实时,starter+ 开启全市场实时。返回值表示是否真正开启。
-        """
+        """仅在当前数据源可以提供实时行情时启动轮询。"""
         if not self.is_realtime_allowed():
-            logger.warning("实时行情开启被拒:当前档位(none)无实时行情权限")
+            logger.warning("实时行情开启被拒，当前实时数据源不可用")
             return False
         self._enabled = True
         self._save_enabled(True)
@@ -427,14 +467,22 @@ class QuoteService:
 
         用于盘后管道/数据修正运行期间, 防止实时行情覆写管道正在写的 parquet。
         与 stop() 的区别: 线程继续存活但跳过 _fetch_quotes; preferences 开关态不变,
-        管道结束调用 resume() 即恢复。线程级检查, 即时生效, 无 join 等待。
+        等当前取数完成并落盘后，管道才可以开始写同一分区。
         """
-        self._paused = True
+        with self._fetch_lock:
+            if not self._flush_pending_to_disk(force=True):
+                raise OSError("盘中日 K 尚未落盘，无法启动数据修复或盘后管道")
+            # 恢复后从第一份新快照重新计量，避免把暂停期间的交易当成单轮放量。
+            self._prev_stock_volume = None
+            self._pause_depth += 1
+            self._paused = True
         logger.info("行情轮询已临时暂停 (管道/修正运行中)")
 
     def resume(self) -> None:
         """恢复暂停的行情轮询取数 (对应 pause)。"""
-        self._paused = False
+        with self._fetch_lock:
+            self._pause_depth = max(0, self._pause_depth - 1)
+            self._paused = self._pause_depth > 0
         logger.info("行情轮询已恢复")
 
     def is_paused(self) -> bool:
@@ -474,11 +522,14 @@ class QuoteService:
             return
         if preferences.get_realtime_quotes_enabled():
             self.start()
+        else:
+            logger.info("实时行情未启动，用户已关闭自动行情")
 
     def set_repo(self, repo) -> None:
         """注入 KlineRepository, 用于实时落盘。"""
         self._repo = repo
         self._etf_history_cache = None
+        self._index_history_cache = None
 
     def set_app_state(self, app_state) -> None:
         """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
@@ -607,24 +658,18 @@ class QuoteService:
     @staticmethod
     def _current_tier() -> str:
         """获取当前档位名（小写）。"""
-        from app.tickflow.policy import tier_label
-        return tier_label().split()[0].split("+")[0].strip().lower()
+        from app.tickflow.policy import base_tier_name
+        return base_tier_name()
 
     @classmethod
     def realtime_mode(cls) -> str:
-        """当前实时行情模式: none / full_market。
-
-        TickFlow 免费档不再提供"自选前 5 只"降级实时(自定义源 fuyao 的全市场
-        快照已全面覆盖且免费); TickFlow 免费档 = 无实时, 接入自定义实时源
-        (如 fuyao)或升级 TickFlow 后恢复全市场模式。
-        """
+        """按当前生效源判断，未配置完成的插件不能启动轮询。"""
+        from app.data_providers.capabilities import capability_gate
         from app.services import preferences
-        if preferences.get_realtime_data_provider() != "tickflow":
-            return "full_market"
-        tier = cls._current_tier()
-        if tier in ("none", "free"):
-            return "none"
-        return "full_market"
+
+        tier = cls._current_tier() if preferences.get_realtime_data_provider() == "tickflow" else "none"
+        usable, _ = capability_gate("realtime", tier)
+        return "full_market" if usable else "none"
 
     @classmethod
     def is_realtime_allowed(cls) -> bool:
@@ -749,6 +794,9 @@ class QuoteService:
             final=is_final,
             final_boundary_ms=self._final_boundary_ms(phase) if is_final else None,
         )
+        with self._fetch_lock:
+            if not self._paused:
+                self._flush_pending_to_disk(force=True)
         return self.status()
 
     # ================================================================
@@ -774,7 +822,7 @@ class QuoteService:
                         if is_final:
                             key = self._final_sync_key(phase)
                             label = "午休" if phase == "morning_final" else "收盘"
-                            if key and ok and self._last_final_confirmed:
+                            if key and ok and self._last_final_confirmed and not self._pending_live_writes:
                                 self._final_sync_done.add(key)
                                 self._final_sync_failed.pop(key, None)
                                 logger.info("%s 最终行情同步完成 (快照时间戳已达边界), 进入休盘态", label)
@@ -799,6 +847,10 @@ class QuoteService:
                                     logger.warning("%s 最终行情同步失败, 将继续重试", label)
                     else:
                         logger.debug("非轮询阶段(%s), 跳过行情轮询", phase)
+                    if self._pending_live_writes:
+                        with self._fetch_lock:
+                            if not self._paused:
+                                self._flush_pending_to_disk()
             except Exception as e:  # noqa: BLE001
                 logger.warning("行情轮询异常: %s", e)
 
@@ -840,8 +892,11 @@ class QuoteService:
                 return self._last_quote_outcome
             before = self._fetched_at
             if final:
+                self._last_final_confirmed = None
                 logger.info("最终行情同步开始")
             snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms)
+            if self._thread is None and not self._running:
+                self._flush_pending_to_disk(force=True)
             updated = self._fetched_at > before
             self._last_quote_key = key
             self._last_quote_outcome = updated
@@ -855,18 +910,19 @@ class QuoteService:
 
     def _fetch_full_market_quotes(
         self, final_boundary_ms: int | None = None
-    ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
+    ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """拉取全市场行情 → 写 daily + 计算 enriched + 更新缓存。
 
-        返回 (daily_df, quote_extra) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
+        返回 (daily_df, quote_extra, etf_snapshot) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
         """
         from app.services import preferences
 
         source_stamp = preferences.data_source_stamp()
         provider_name = preferences.get_realtime_data_provider()
-        configured = str(preferences.load().get("realtime_data_provider") or "").strip().lower()
-        if configured and configured != "tickflow" and provider_name == "tickflow":
-            provider_name = configured
+        if provider_name != self._prev_volume_provider:
+            # 切换源后累计量可能有延迟或口径差异，首轮只建立基线。
+            self._prev_stock_volume = None
+            self._prev_volume_provider = provider_name
         demand = self._wanted_quotes()
         if provider_name != "tickflow":
             from app.data_providers import custom as custom_sources
@@ -1032,9 +1088,9 @@ class QuoteService:
             prev_close = q.get("prev_close")
             change_amount = ext.get("change_amount")
             change_pct = ext.get("change_pct")
-            if change_amount is None and last_price is not None and prev_close is not None:
+            if change_amount is None and float(last_price or 0) > 0 and float(prev_close or 0) > 0:
                 change_amount = float(last_price) - float(prev_close)
-            if change_pct is None and change_amount is not None and prev_close not in (None, 0):
+            if change_pct is None and change_amount is not None and float(prev_close or 0) > 0:
                 # 与 API ext.change_pct 同为小数制 (0.0366 = 3.66%),
                 # enriched 全项目约定小数 (见 pipeline.py), 此处不可乘 100
                 change_pct = float(change_amount) / float(prev_close)
@@ -1074,14 +1130,13 @@ class QuoteService:
         replace_index_cache: bool = True,
         final_boundary_ms: int | None = None,
         partial_assets: set[str] | None = None,
-    ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
-        """把全市场 records 写盘并增量计算 enriched。
+    ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
+        """把全市场 records 更新到内存，定时发布日 K 和 enriched。
 
         final_boundary_ms (final 定版边界) 传入时, 快照最大时间戳未达边界的本轮
         只更新展示缓存, 不写 daily/enriched、不评估监控 —— 防止收盘后数据源仍
         返回竞价前旧价时把陈旧收盘价固化到当日分区。
         """
-        from app.services import preferences
         all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
         core_index_symbols = set(CORE_INDEX_SYMBOLS)
         all_index_symbols.update(core_index_symbols)
@@ -1148,58 +1203,72 @@ class QuoteService:
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
 
-        # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
         daily_df = self._build_daily(stock_records)
-        if not daily_df.is_empty() and self._repo:
-            try:
-                if partial_assets and "stock" in partial_assets:
-                    self._repo.merge_live_daily_asset("stock", daily_df)
-                else:
-                    self._repo.flush_live_daily(daily_df)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("日K写盘失败: %s", e)
-
         etf_daily_df = self._build_daily(etf_records)
-        if not etf_daily_df.is_empty() and self._repo:
-            try:
-                if partial_assets and "etf" in partial_assets:
-                    self._repo.merge_live_daily_asset("etf", etf_daily_df)
-                else:
-                    self._repo.flush_live_daily_asset("etf", etf_daily_df)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("ETF 日K写盘失败: %s", e)
-
-        # ---- 构建 API 直接值的补充表 (不写 daily, 只用于 enriched 计算) ----
+        etf_extra = self._build_quote_extra(etf_records)
         quote_extra = self._build_quote_extra(stock_records)
-        etf_quote_extra = self._build_quote_extra(etf_records)
-
-        # ---- 增量计算 enriched + 写盘 + 更新缓存 ----
-        if not daily_df.is_empty() and self._repo:
-            self._flush_live_enriched(daily_df, quote_extra, asset_type="stock",
-                                      merge=bool(partial_assets and "stock" in partial_assets))
-        if not etf_daily_df.is_empty() and self._repo:
-            self._flush_live_enriched(etf_daily_df, etf_quote_extra, asset_type="etf",
-                                      merge=bool(partial_assets and "etf" in partial_assets))
-        # ---- 指数: 核心四只每轮已显式拉取, 与股票/ETF 同口径 merge 写盘 ----
-        # 不能再门控 has_asset_rules("index"): 默认配置无指数监控规则, 否则
-        # 盘中 kline_index_enriched 停在上一交易日, 读侧守卫直接跳过不注入。
-        # 指数为按码显式拉取 (部分标的) → merge 不截断分区。
-        if self._repo:
-            index_daily_df = self._build_daily(index_records)
-            if not index_daily_df.is_empty():
-                try:
-                    self._repo.merge_live_daily_asset("index", index_daily_df)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("指数日K写盘失败: %s", e)
-                self._flush_live_enriched(index_daily_df, self._build_quote_extra(index_records), asset_type="index", merge=True)
+        if self._repo is not None:
+            for asset, daily, extra in (
+                ("stock", daily_df, quote_extra),
+                ("etf", etf_daily_df, etf_extra),
+                ("index", self._build_daily(index_records), self._build_quote_extra(index_records)),
+            ):
+                if daily.is_empty():
+                    continue
+                # 指数每轮按码拉取，不能覆盖未被查询的指数。
+                merge = asset == "index" or asset in (partial_assets or ())
+                self._stage_live_write(asset, daily, merge=merge, enriched=False)
+                self._flush_live_enriched(daily, extra, asset_type=asset, merge=merge, persist=False)
+            self._flush_pending_to_disk(force=confirmed_final is True)
 
         # ---- 通知 SSE ----
         self._broadcast_quote_updated()
 
         # ---- 策略监控 + 告警评估 ----
         # 由调用方 (_fetch_quotes) 持 _evaluate_lock 在取数锁外执行;
-        # 返回本轮快照 (daily_df, quote_extra) 作为评估输入
-        return daily_df, quote_extra
+        # 仅使用本轮通过交易日与停牌过滤的 ETF 原始价，不从磁盘或前轮缓存补齐。
+        etf_snapshot = etf_daily_df
+        if not etf_daily_df.is_empty() and "prev_close" in etf_extra.columns:
+            etf_snapshot = etf_daily_df.join(etf_extra.select("symbol", "prev_close"), on="symbol", how="left")
+        return daily_df, quote_extra, etf_snapshot
+
+    def _stage_live_write(self, asset: str, frame: pl.DataFrame, *, merge: bool, enriched: bool) -> None:
+        key = (frame["date"][0], asset, enriched)
+        previous = self._pending_live_writes.get(key)
+        if merge and previous is not None:
+            previous_frame, merge = previous
+            frame = pl.concat([previous_frame, frame], how="diagonal_relaxed").unique(
+                subset=["symbol", "date"], keep="last",
+            )
+        self._pending_live_writes[key] = (frame, merge)
+
+    def _flush_pending_to_disk(self, *, force: bool = False) -> bool:
+        """由取数锁串行化。失败的分区保留待写快照供下一次重试。"""
+        if not self._pending_live_writes:
+            return True
+        now = time.monotonic()
+        if not force and self._last_disk_flush_at is not None and now - self._last_disk_flush_at < _DISK_FLUSH_INTERVAL_S:
+            return False
+        self._last_disk_flush_at = now
+        for key in sorted(self._pending_live_writes):
+            day, asset, enriched = key
+            if enriched and (day, asset, False) in self._pending_live_writes:
+                continue  # 原始日 K 未发布成功，先保留其对应的 enriched。
+            frame, merge = self._pending_live_writes[key]
+            try:
+                if enriched:
+                    self._repo.persist_live_enriched_asset(asset, frame, merge=merge)
+                elif merge:
+                    self._repo.merge_live_daily_asset(asset, frame)
+                elif asset == "stock":
+                    self._repo.flush_live_daily(frame)
+                else:
+                    self._repo.flush_live_daily_asset(asset, frame)
+            except Exception:
+                logger.warning("盘中 %s %s %s 写盘失败，将重试", day, asset, "指标" if enriched else "日K", exc_info=True)
+            else:
+                del self._pending_live_writes[key]
+        return not self._pending_live_writes
 
     # ================================================================
     # 工具
@@ -1217,12 +1286,12 @@ class QuoteService:
         return out
 
     @staticmethod
-    @staticmethod
     def _build_daily(records: list[dict]) -> pl.DataFrame:
         """将 API records 转为日K格式 DataFrame (OHLCV + quote_ts, 写 kline_daily 用)。"""
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        # 部分插件的时间戳等字段可能在前 100 条之后才出现，不能漏掉旧日过滤。
+        df = pl.DataFrame(records, infer_schema_length=None)
         cols_map = {
             "symbol": "symbol",
             "last_price": "close",
@@ -1280,16 +1349,14 @@ class QuoteService:
         """
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "prev_close", "change_pct", "change_amount",
             "amplitude", "turnover_rate",
         ] if c in df.columns]
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
-        # 整列 null = 数据源未提供该字段 (如 fuyao 的 turnover_rate/amplitude 显式置 None),
-        # 必须丢弃: 下游 compute_enriched_today 对这些列是「列存在即直接采用」,
-        # 转发全空列会跳过回退计算, 当日换手/振幅将永远为空且每轮实时覆写自锁
+        # 整列 null 表示源未提供该字段，部分缺失由增量指标逐行补算。
         keep = [c for c in keep if c == "symbol" or df[c].null_count() < len(df)]
         out = df.select(keep)
         # 实时 API 的 turnover_rate 入口契约为小数制(0.05 = 5%).
@@ -1308,7 +1375,7 @@ class QuoteService:
         """
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "name", "last_price", "prev_close", "open", "high", "low",
             "volume", "amount", "change_pct", "change_amount", "amplitude", "timestamp", "session",
@@ -1316,20 +1383,16 @@ class QuoteService:
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
         df = df.select(keep)
-        # 自定义源可能不提供 change_pct/change_amount, 按 last_price/prev_close 补算
-        # (TickFlow 路径在 _fetch_full_market_quotes 已算好, 此处只补缺失的)
-        if "change_pct" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
-            # prev_close=0 → inf (非合法 JSON), prev_close=null → null; 用 when 守护
-            df = df.with_columns(
-                pl.when(pl.col("prev_close") != 0)
-                .then((pl.col("last_price") - pl.col("prev_close")) / pl.col("prev_close"))
-                .otherwise(None)
-                .alias("change_pct")
-            )
-        if "change_amount" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
-            df = df.with_columns(
-                (pl.col("last_price") - pl.col("prev_close")).alias("change_amount")
-            )
+        # 同一批里可能只有部分指数缺字段，逐行补算并保留源提供的有效值。
+        if "last_price" in df.columns and "prev_close" in df.columns:
+            prev = pl.col("prev_close").cast(pl.Float64, strict=False)
+            last = pl.col("last_price").cast(pl.Float64, strict=False)
+            delta = pl.when(prev.is_finite() & (prev > 0) & last.is_finite() & (last > 0)).then(last - prev)
+            for field, fallback in (("change_pct", delta / prev), ("change_amount", delta)):
+                if field in df.columns:
+                    value = pl.col(field).cast(pl.Float64, strict=False)
+                    fallback = pl.when(value.is_finite()).then(value).otherwise(fallback)
+                df = df.with_columns(fallback.alias(field))
         # change_pct / amplitude: 小数 → 百分比 (统一指数展示口径)
         for col in ("change_pct", "amplitude"):
             if col in df.columns:
@@ -1464,7 +1527,9 @@ class QuoteService:
     # 策略监控
     # ================================================================
 
-    def _evaluate_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None) -> None:
+    def _evaluate_monitors(
+        self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None, etf_snapshot: pl.DataFrame | None = None,
+    ) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
         try:
             # 连续竞价时段正常评估; 集合竞价窗口 (9:25:30~9:30) 额外允许「策略类规则」
@@ -1491,6 +1556,7 @@ class QuoteService:
             # 集合竞价窗口(9:25:30~9:30)只跑策略类规则: 策略读 9:25 定型盘口径正确,
             # 价格/信号/板块/异动轮依赖连续竞价行情, 盘前评估会拿指示价误触发。
             auction_only = auction_strategy_window and not in_continuous
+            rule_types = frozenset({"strategy"}) if auction_only else None
 
             # 通用监控规则评估 (统一引擎: signal/price/market/strategy)
             if self._app_state:
@@ -1531,15 +1597,7 @@ class QuoteService:
                         if callable(uses_vwap_dev) and uses_vwap_dev("stock"):
                             eval_df = self._inject_vwap_dev(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
-                        # 集合竞价窗口内只跑策略类规则: 竞价策略读 9:25 定型盘,
-                        # 而价格/信号类规则若在此刻评估会用竞价指示价触发误报。
-                        if auction_only:
-                            rule_events = engine.evaluate(
-                                eval_df, asset_type="stock",
-                                rule_types=frozenset({"strategy"}),
-                            )
-                        else:
-                            rule_events = engine.evaluate(eval_df, asset_type="stock")
+                        rule_events = engine.evaluate(eval_df, asset_type="stock", rule_types=rule_types)
                         if engine.consume_strategy_result_updates():
                             self.notify_strategy_results_updated()
                     # 集合竞价窗口只跑策略规则: 板块/异动/日期轮都依赖连续竞价行情,
@@ -1584,7 +1642,7 @@ class QuoteService:
                             if not etf_enriched.is_empty() and etf_date == cn_today():
                                 etf_enriched = self._inject_intraday_signals(etf_enriched, engine, "etf")
                                 rule_events = rule_events + engine.evaluate(
-                                    etf_enriched, asset_type="etf", reset_strategy_results=False,
+                                    etf_enriched, asset_type="etf", reset_strategy_results=False, rule_types=rule_types,
                                 )
                         except Exception as e:  # noqa: BLE001
                             logger.warning("ETF 监控评估失败 (不影响股票告警): %s", e)
@@ -1597,7 +1655,7 @@ class QuoteService:
                             if not index_enriched.is_empty() and index_date == cn_today():
                                 index_enriched = self._inject_intraday_signals(index_enriched, engine, "index")
                                 rule_events = rule_events + engine.evaluate(
-                                    index_enriched, asset_type="index", reset_strategy_results=False,
+                                    index_enriched, asset_type="index", reset_strategy_results=False, rule_types=rule_types,
                                 )
                         except Exception as e:  # noqa: BLE001
                             logger.warning("指数监控评估失败 (不影响股票/ETF 告警): %s", e)
@@ -1669,9 +1727,9 @@ class QuoteService:
 
             # 模拟盘钩子: 与监控评估同频 —— ① 用同一份实时快照撮合 pending 即时单;
             # ② rule_events 喂给自动跟单规则触发自动下单。逐账户执行 (账户间规则与订单隔离)。
-            # 即时撮合仅股票 (ETF 即时单在下单时已转次日开盘); 独立 try ——
-            # 模拟盘任何异常只留痕, 不得影响监控告警链路。
-            if stock_ready and self._app_state is not None:
+            # ETF 可独立报价。集合竞价窗口仍可提交策略单，连续竞价才撮合即时单。
+            etf_ready = etf_snapshot is not None and not etf_snapshot.is_empty()
+            if self._app_state is not None and (stock_ready or etf_ready or paper_watch_events):
                 try:
                     from app.strategy import paper as paper_trading
                     from app.strategy import paper_auto
@@ -1680,11 +1738,30 @@ class QuoteService:
                         enriched_today["symbol"].to_list(),
                         enriched_today["raw_close"].to_list(),
                         strict=False,
-                    ))
+                    )) if stock_ready else {}
+                    refs, stamps = {}, {}
+                    if stock_ready and "quote_ts" in enriched_today.columns:
+                        stamps.update(zip(enriched_today["symbol"], enriched_today["quote_ts"], strict=True))
+                    if etf_ready and {"symbol", "date", "close", "quote_ts"} <= set(etf_snapshot.columns):
+                        from app.services.quote_freshness import QuoteFreshness
+
+                        freshness = QuoteFreshness(now=cn_now(), interval=self._interval)
+                        now_ms = int(freshness.now.timestamp() * 1000)
+                        fresh = etf_snapshot.filter(
+                            (pl.col("date") == freshness.now.date())
+                            & pl.col("quote_ts").is_between(now_ms - freshness.max_age_ms, now_ms)
+                        )
+                        snapshot.update(zip(fresh["symbol"], fresh["close"], strict=True))
+                        stamps.update(zip(fresh["symbol"], fresh["quote_ts"], strict=True))
+                        if "prev_close" in fresh.columns:
+                            refs = dict(zip(fresh["symbol"], fresh["prev_close"], strict=True))
                     paper_events: list[dict] = []
                     for acc_id in paper_trading.list_account_ids(data_dir):
-                        paper_events.extend(
-                            paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
+                        if in_continuous and snapshot:
+                            paper_events.extend(paper_trading.evaluate_intraday(
+                                data_dir, snapshot, account_id=acc_id, reference_prices=refs, quote_times=stamps,
+                                stock_bars=daily_df if stock_ready else None,
+                            ))
                         feed = rule_events + paper_watch_events
                         if feed:
                             created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)
@@ -1874,17 +1951,16 @@ class QuoteService:
             self._prev_volume_date = today
             self._volume_delta = {}
 
-        cur: dict[str, tuple[float, float]] = {}
+        cur: dict[str, tuple[float, float | None]] = {}
         for r in stock_records:
             sym = r.get("symbol")
             vol = r.get("volume")
             amt = r.get("amount")
-            if not sym or not isinstance(vol, (int, float)):
+            if not sym or type(vol) not in (int, float) or not math.isfinite(vol) or vol < 0:
                 continue
-            cur[str(sym)] = (
-                float(vol),
-                float(amt) if isinstance(amt, (int, float)) else 0.0,
-            )
+            # 缺成交额仍可比较成交量，但不能把缺失当成累计成交额为零。
+            valid_amount = type(amt) in (int, float) and math.isfinite(amt) and amt >= 0
+            cur[str(sym)] = (float(vol), float(amt) if valid_amount else None)
 
         prev = self._prev_stock_volume
         prev_ts = self._prev_volume_fetched_at
@@ -1894,11 +1970,17 @@ class QuoteService:
             and self._is_continuous_trading()
             and prev_ts >= self._continuous_session_start_ms()
         ):
-            delta = {
-                sym: (v - prev[sym][0], a - prev[sym][1])
-                for sym, (v, a) in cur.items()
-                if sym in prev and v >= prev[sym][0] and a >= prev[sym][1] and v - prev[sym][0] > 0
-            }
+            delta = {}
+            for sym, (volume, amount) in cur.items():
+                old = prev.get(sym)
+                if old is None or volume <= old[0]:
+                    continue
+                change = None
+                if amount is not None and old[1] is not None:
+                    if amount < old[1]:
+                        continue
+                    change = amount - old[1]
+                delta[sym] = (volume - old[0], change)
             self._volume_delta = delta
             self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
         else:
@@ -1913,6 +1995,9 @@ class QuoteService:
         _volume_delta (手) / _volume_delta_amount (元) / _volume_delta_span (秒, 快照间隔)。
         无有效差值 (首轮/开盘保护/暂停后恢复) 时返回原 df, 规则安全降级不触发。
         """
+        enriched_today = enriched_today.drop(
+            "_volume_delta", "_volume_delta_amount", "_volume_delta_span", strict=False,
+        )
         try:
             delta = self._volume_delta
             if not delta:
@@ -1924,12 +2009,7 @@ class QuoteService:
                 "_volume_delta_amount": [a for _, a in delta.values()],
                 "_volume_delta_span": [span] * len(delta),
             })
-            drop_cols = [
-                c for c in ("_volume_delta", "_volume_delta_amount", "_volume_delta_span")
-                if c in enriched_today.columns
-            ]
-            df = enriched_today.drop(drop_cols) if drop_cols else enriched_today
-            return df.join(delta_df, on="symbol", how="left")
+            return enriched_today.join(delta_df, on="symbol", how="left")
         except Exception as e:  # noqa: BLE001
             logger.debug("快照差值注入失败 (volume_delta 规则将不触发): %s", e)
             return enriched_today
@@ -1979,6 +2059,8 @@ class QuoteService:
         涨停封单(买一量) + 跌停封单(卖一量)合并, 供 ladder 规则评估。
         depth 未就绪时返回原 df (不注入, ladder 规则安全降级不触发)。
         """
+        columns = ["_sealed_vol", "_sealed_direction"]
+        enriched_today = enriched_today.drop(columns, strict=False)
         try:
             depth_svc = getattr(self._app_state, "depth_service", None)
             if not depth_svc:
@@ -1986,25 +2068,17 @@ class QuoteService:
             # enriched_date 可能是 date 或字符串, 统一为 date
             from datetime import date as date_cls
             target_date = enriched_date if isinstance(enriched_date, date_cls) else date_cls.fromisoformat(str(enriched_date))
-            # 取涨停 + 跌停封单, 合并 {symbol: vol}
-            up_map = depth_svc.get_sealed_map(target_date, is_down=False)
-            down_map = depth_svc.get_sealed_map(target_date, is_down=True)
-            sealed: dict[str, int] = {}
-            for m in (up_map, down_map):
-                for sym, info in m.items():
-                    vol = (info or {}).get("vol")
-                    if vol and vol > 0:
-                        sealed[sym] = vol  # 后者覆盖前者 (同 symbol 不可能在涨跌停都封单)
+            # 两个方向的 map 都包含全部标的，普通买一/卖一有量不代表已经封板。
+            sealed = []
+            for direction in ("up", "down"):
+                snapshot = depth_svc.get_sealed_map(target_date, is_down=direction == "down")
+                for sym, info in snapshot.items():
+                    if info and info.get("sealed") is True and (info.get("vol") or 0) > 0:
+                        sealed.append((sym, info["vol"], direction))
             if not sealed:
                 return enriched_today
-            # 构造 (symbol, _sealed_vol) DataFrame, join 到 enriched 副本
-            sealed_df = pl.DataFrame({
-                "symbol": list(sealed.keys()),
-                "_sealed_vol": list(sealed.values()),
-            })
-            # 若已有残留列先移除 (避免重复 join 报错)
-            df = enriched_today.drop("_sealed_vol") if "_sealed_vol" in enriched_today.columns else enriched_today
-            return df.join(sealed_df, on="symbol", how="left")
+            sealed_df = pl.DataFrame(sealed, schema=["symbol", *columns], orient="row")
+            return enriched_today.join(sealed_df, on="symbol", how="left")
         except Exception as e:  # noqa: BLE001
             logger.debug("封单注入失败 (ladder 规则将不触发): %s", e)
             return enriched_today
@@ -2024,15 +2098,25 @@ class QuoteService:
             from app import secrets_store
             from app.services import email_adapter, preferences, webhook_adapter
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
+            feishu_map = {
+                item["id"]: item
+                for item in preferences.get_feishu_webhooks()
+                if item.get("url")
+            }
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
             email_config = preferences.get_email_smtp_config()
             email_password = secrets_store.get_email_smtp_password()
-            if not any((feishu_url, wecom_url, custom_url, email_adapter.is_configured(email_config))):
+            if not any((feishu_map, wecom_url, custom_url, email_adapter.is_configured(email_config))):
                 return
+
+            registry = getattr(getattr(self, "_app_state", None), "extension_registry", None)
+            repo = getattr(self, "_repo", None)
+            card_formatters = (
+                registry.feishu_card_formatters()
+                if feishu_map and registry is not None and repo is not None else ()
+            )
 
             # 反查规则, 过滤出启用推送的事件
             rules = engine.rules if engine is not None else {}
@@ -2044,6 +2128,7 @@ class QuoteService:
                 channels = rule.get("webhook_channels") if rule else None
                 if not channels:
                     continue
+                selected_channels = list(dict.fromkeys(channels))
                 source = ev.get("source", "")
                 source_label = SOURCE_LABELS.get(source, source or "通知")
                 symbol = ev.get("symbol") or ""
@@ -2054,27 +2139,42 @@ class QuoteService:
                 # 补上触发时的现价/涨跌幅, 让推送可执行 (止损到底触发在哪个价位)
                 body = _body_with_quote(body, ev)
                 # 提交到独立线程池, 不阻塞行情轮询线程 (webhook 慢/重试不拖累实时行情+告警)。
-                # 按渠道独立投递: 只投递同时“已勾选 + 已配置”的渠道。
+                # 按渠道独立投递: 只投递同时“已勾选 + 已配置”的渠道 (支持同规则多飞书群)。
                 # 应用内 alerts.jsonl 记录与 SSE 已在前面完成, 不依赖 webhook 成败,
                 # 失败由 webhook_adapter 记 WARNING(可见)。
-                if feishu_url and "feishu" in channels:
-                    _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, feishu_url, title, body, feishu_secret)
+                for ch in selected_channels:
+                    if not preferences.is_feishu_channel(ch):
+                        continue
+                    target = feishu_map.get(ch)
+                    if not target:
+                        continue
+                    f_url = target["url"]
+                    f_secret = target.get("secret", "")
+                    if card_formatters:
+                        context = FeishuCardContext(BACKEND_EXTENSION_API_VERSION, repo.store.data_dir)
+                        _WEBHOOK_EXECUTOR.submit(
+                            _deliver_feishu_alert, f_url, title, body, f_secret, ev, context, card_formatters,
+                        )
+                    else:
+                        _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, f_url, title, body, f_secret)
                     enqueued += 1
-                if wecom_url and "wecom" in channels:
+                if wecom_url and "wecom" in selected_channels:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, title, body)
                     enqueued += 1
-                if custom_url and "custom" in channels:
+                if custom_url and "custom" in selected_channels:
+                    # 合批标的供飞书卡片使用，第三方 webhook 沿用既有事件字段。
+                    custom_event = {key: value for key, value in ev.items() if key != "strategy_members"}
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_custom,
                         custom_url,
                         title,
                         body,
                         "monitor_alert",
-                        ev,
+                        custom_event,
                         custom_secret,
                     )
                     enqueued += 1
-                if email_adapter.is_configured(email_config) and "email" in channels:
+                if email_adapter.is_configured(email_config) and "email" in selected_channels:
                     _WEBHOOK_EXECUTOR.submit(
                         email_adapter.send_email,
                         email_config,
@@ -2105,19 +2205,37 @@ class QuoteService:
         """
         try:
             from app import secrets_store
-            from app.services import preferences, webhook_adapter
+            from app.services import email_adapter, preferences, webhook_adapter
 
-            # 独立开关: 模拟盘成交不经规则的 webhook_channels 勾选, 只受这个总开关
-            # 控制。关掉它只停模拟盘, 策略告警与竞价推送照常。
+            # 独立开关 + 多选渠道: 模拟盘成交不经规则的 webhook_channels 勾选,
+            # 只受 paper_webhook_enabled 总开关与 paper_webhook_channels 勾选控制。
             if not preferences.get_paper_webhook_enabled():
                 return
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
+            paper_channels = preferences.get_paper_webhook_channels()
+            if not paper_channels:
+                return
+
+            feishu_map = {
+                item["id"]: item
+                for item in preferences.get_feishu_webhooks()
+                if item.get("url")
+            }
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
-            if not any((feishu_url, wecom_url, custom_url)):
+            email_config = preferences.get_email_smtp_config()
+            email_password = secrets_store.get_email_smtp_password()
+            email_ready = email_adapter.is_configured(email_config)
+
+            selected_feishu = [
+                feishu_map[ch] for ch in paper_channels
+                if preferences.is_feishu_channel(ch) and ch in feishu_map
+            ]
+            use_wecom = bool(wecom_url and "wecom" in paper_channels)
+            use_custom = bool(custom_url and "custom" in paper_channels)
+            use_email = bool(email_ready and "email" in paper_channels)
+            if not any((selected_feishu, use_wecom, use_custom, use_email)):
                 return
 
             # 名称: symbol → name (维表 memo, 不做 iter_rows 重建)
@@ -2182,16 +2300,30 @@ class QuoteService:
                     ),
                 })
 
-                if feishu_url:
+                for target in selected_feishu:
                     _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)
+                        webhook_adapter.send_feishu,
+                        target["url"],
+                        "模拟盘成交",
+                        body,
+                        target.get("secret", ""),
+                    )
                     enqueued += 1
-                if wecom_url:
+                if use_wecom:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, "模拟盘成交", body)
                     enqueued += 1
-                if custom_url:
+                if use_custom:
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_custom, custom_url, "模拟盘成交", body, "paper_fill", ev, custom_secret)
+                    enqueued += 1
+                if use_email:
+                    _WEBHOOK_EXECUTOR.submit(
+                        email_adapter.send_email,
+                        email_config,
+                        email_password,
+                        "模拟盘成交",
+                        body,
+                    )
                     enqueued += 1
             if enqueued:
                 logger.info("模拟盘 Webhook 已提交 %d 条 (异步投递, 失败记 WARNING)", enqueued)
@@ -2245,7 +2377,7 @@ class QuoteService:
     # ================================================================
 
     @staticmethod
-    def _etf_history_files(root: Path, today: date) -> tuple:
+    def _live_history_files(root: Path, today: date) -> tuple:
         # Daily storage uses date partitions. Probe only the existing 150-day
         # warmup horizon, so old years and today's repeated writes cost no scan.
         files = []
@@ -2260,13 +2392,22 @@ class QuoteService:
         return tuple(files)
 
     def _etf_live_history(self, today: date, columns: list[str]) -> pl.DataFrame | None:
-        root = self._repo.store.data_dir / "kline_etf_daily"
-        files = self._etf_history_files(root, today)
+        return self._cached_live_history("kline_etf_daily", "_etf_history_cache", today, columns)
+
+    def _index_live_history(self, today: date, columns: list[str]) -> pl.DataFrame | None:
+        # 指数没有递推状态, 每轮都走全量重算; 历史窗口盘中不变, 按文件指纹缓存避免每轮重扫 150 天磁盘。
+        return self._cached_live_history("kline_index_daily", "_index_history_cache", today, columns)
+
+    def _cached_live_history(
+        self, table: str, cache_attr: str, today: date, columns: list[str],
+    ) -> pl.DataFrame | None:
+        root = self._repo.store.data_dir / table
+        files = self._live_history_files(root, today)
         if not files:
-            self._etf_history_cache = None
+            setattr(self, cache_attr, None)
             return None  # Preserve the original empty-history fallback.
-        key = (str(root), today, files)
-        cached = self._etf_history_cache
+        key = (str(root), today, tuple(columns), files)
+        cached = getattr(self, cache_attr)
         if cached is not None and cached[0] == key:
             return cached[1]
         frame = guarded_collect(
@@ -2276,14 +2417,16 @@ class QuoteService:
             .sort(["symbol", "date"]),
             priority="background",
         )
-        # A bounded immutable input cache only: formulas, adjustment factors and
-        # signals are still evaluated on each tick by the original pipeline.
-        self._etf_history_cache = None
-        if frame.estimated_size() <= 64 * 1024**2 and files == self._etf_history_files(root, today):
-            self._etf_history_cache = (key, frame)
+        # Cache only the immutable input. Prices and indicators still use the current snapshot.
+        setattr(self, cache_attr, None)
+        if frame.estimated_size() <= 64 * 1024**2 and files == self._live_history_files(root, today):
+            setattr(self, cache_attr, (key, frame))
         return frame
 
-    def _flush_live_enriched(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame = None, asset_type: str = "stock", merge: bool = False) -> None:
+    def _flush_live_enriched(
+        self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None = None,
+        asset_type: str = "stock", merge: bool = False, *, persist: bool = True,
+    ) -> None:
         """增量计算今天的 enriched: 用昨天的递推状态 + 今天 OHLCV → 只算今天 5500 行。
 
         quote_extra: API 直接提供的补充字段 (prev_close, change_pct 等),
@@ -2293,13 +2436,15 @@ class QuoteService:
             today = cn_today()
             t0 = time.perf_counter()
 
-            # ---- 尝试增量路径 ----
-            live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()
-            prev_enriched, prev_date = (
-                self._repo.get_enriched_latest()
-                if asset_type == "stock"
-                else self._repo.get_enriched_latest_asset(asset_type)
-            )
+            # 历史预热会等待重任务资源位，行情线程只读缓存，未就绪时继续计算本轮报价。
+            live_agg = pl.DataFrame()
+            if asset_type == "stock":
+                live_agg = self._repo.get_live_agg(refresh=False)
+                prev_enriched, prev_date = self._repo.get_enriched_latest(refresh=False)
+                if live_agg.is_empty() and self._running:
+                    self._repo.start_enriched_warmup(retry_after=_ENRICHED_WARMUP_RETRY_S)
+            else:
+                prev_enriched, prev_date = self._repo.get_enriched_latest_asset(asset_type)
 
             use_incremental = (
                 asset_type == "stock"
@@ -2349,7 +2494,11 @@ class QuoteService:
                 table = {"etf": "kline_etf_daily", "index": "kline_index_daily"}.get(asset_type, "kline_daily")
                 daily_glob = parquet_glob(self._repo.store.data_dir / table)
                 ohlcv_cols = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
-                hist_df = self._etf_live_history(today, ohlcv_cols) if asset_type == "etf" else None
+                hist_df = (
+                    self._etf_live_history(today, ohlcv_cols) if asset_type == "etf"
+                    else self._index_live_history(today, ohlcv_cols) if asset_type == "index"
+                    else None
+                )
                 if hist_df is None:
                     hist_df = guarded_collect(
                         scan_daily_parquet(daily_glob)
@@ -2359,16 +2508,15 @@ class QuoteService:
                         .sort(["symbol", "date"]),
                         priority="background",
                     )
-                if hist_df.is_empty():
-                    return
-
-                hist_cols = [c for c in ohlcv_cols if c in hist_df.columns]
-                hist_df = hist_df.select(hist_cols).filter(pl.col("date") != today)
-                # 与股票盘中递推窗口同口径: 至少覆盖 60 个交易日, 否则 MA60/60 日极值/60 日动量为空
-                window_start = _live_agg_window_start(hist_df["date"], today, cutoff)
-                hist_df = hist_df.filter(pl.col("date") >= window_start)
                 daily_ohlcv = daily_df.select([c for c in ohlcv_cols if c in daily_df.columns])
-                full_df = pl.concat([hist_df, daily_ohlcv], how="diagonal_relaxed")
+                full_df = daily_ohlcv
+                if not hist_df.is_empty():
+                    hist_cols = [c for c in ohlcv_cols if c in hist_df.columns]
+                    hist_df = hist_df.select(hist_cols).filter(pl.col("date") != today)
+                    # 与股票盘中递推窗口同口径: 至少覆盖 60 个交易日。
+                    window_start = _live_agg_window_start(hist_df["date"], today, cutoff)
+                    hist_df = hist_df.filter(pl.col("date") >= window_start)
+                    full_df = pl.concat([hist_df, daily_ohlcv], how="diagonal_relaxed")
                 full_df = full_df.sort(["symbol", "date"])
 
                 factor_dir = {"stock": "adj_factor", "etf": "adj_factor_etf"}.get(asset_type)
@@ -2385,6 +2533,9 @@ class QuoteService:
                             asset_type, e,
                         )
                 instruments = self._repo.get_instruments() if asset_type == "stock" else None
+                if asset_type == "etf":
+                    # 盘中限价由当日标的与规则确定，不依赖整张股票维表或无日期的旧限价。
+                    instruments = daily_ohlcv.select("symbol").unique()
 
                 enriched_full = compute_enriched(
                     full_df,
@@ -2411,17 +2562,22 @@ class QuoteService:
                 from app.indicators.pipeline import attach_deviation_columns_today
                 try:
                     index_quotes = self.get_index_quotes()
-                except Exception:
+                except Exception:  # noqa: BLE001 — 指数数据不可用时仍发布行情
+                    logger.debug("指数行情暂不可用，跳过实时偏离值参照", exc_info=True)
                     index_quotes = None
                 enriched_today = attach_deviation_columns_today(
                     enriched_today, self._repo.store.data_dir, index_quotes
                 )
 
-            # ---- 写盘 + 更新缓存 ----
-            if merge:
-                self._repo.merge_live_enriched_asset(asset_type, enriched_today)
+            write = self._repo.merge_live_enriched_asset if merge else self._repo.flush_live_enriched_asset
+            if persist:
+                write(asset_type, enriched_today)
             else:
-                self._repo.flush_live_enriched_asset(asset_type, enriched_today)
+                from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+
+                write(asset_type, enriched_today, persist=False)
+                storage = enriched_today.select(c for c in ENRICHED_STORAGE_COLS if c in enriched_today.columns)
+                self._stage_live_write(asset_type, storage, merge=merge, enriched=True)
 
             elapsed = time.perf_counter() - t0
             mode_label = "增量" if use_incremental else "全量"

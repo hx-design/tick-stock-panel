@@ -93,20 +93,6 @@ function TierReqChip({ tier, currentLabel }: { tier: string; currentLabel?: stri
   )
 }
 
-/** TickFlow「已适配全档位」标识: Expert 三色渐变(全档位体系里最醒目的身份色) */
-function AllTiersBadge({ size = 'text-[10px]' }: { size?: string }) {
-  const t = tierStyle('expert')
-  return (
-    <span
-      className="inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-medium leading-none"
-      style={t.tagBg}
-      title="无 Key 到 Expert 各订阅档位均有可用能力 — 日K全档位可用, 除权/分钟/财务等高级能力按订阅档位解锁"
-    >
-      <span className={size} style={t.labelTextStyle}>✦ 已适配全档位</span>
-    </span>
-  )
-}
-
 /** 提供方标签样式: 当前项高亮(accent), 其余弱化可点; 未就绪源禁用置灰 */
 function tagCls(active: boolean, disabled = false, interactive = true) {
   const base = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition-colors select-none'
@@ -437,7 +423,7 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
           <div className="text-[11px] leading-relaxed text-warning/90">
             <span className="font-medium">该数据源按积分计费。</span>
             {plugin.billing_note
-              || '各能力取数均消耗积分;拉取越频繁、范围越大,消耗越高,具体以商城「积分明细」为准。'}
+              || '调用频率和取数范围可能影响积分消耗，具体以数据供应商的计费说明为准。'}
           </div>
         </div>
       )}
@@ -557,7 +543,7 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
         const title = servingNow
           ? `正在提供「${cap.label}」${paid ? ' · 积分计费' : ''}`
           : locked
-            ? `TickFlow 需 ${tierReqText(cap.tf_tier)} · 当前档位未解锁`
+            ? `当前无法提供「${cap.label}」`
             : `已适配「${cap.label}」${paid ? ' · 积分计费' : ''}`
         return (
           <span
@@ -795,7 +781,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                       : 'border-border/60 bg-elevated/20 hover:bg-elevated/40 cursor-pointer'
                 }`}
               >
-                {/* 名称行: 服务点 + 名称 + 档位/第三方标识 */}
+                {/* 名称行: 服务点 + 名称 + 第三方标识 */}
                 <div className="flex items-center gap-2">
                   <span
                     className={`h-1.5 w-1.5 rounded-full shrink-0 ${
@@ -805,9 +791,6 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                   <span className={`text-sm truncate flex-1 ${servingCount > 0 ? 'font-medium text-foreground' : 'text-secondary'}`}>
                     {item.display_name}
                   </span>
-                  {isTf && matrix.data?.tickflow_tier && (
-                    <TierTag label={matrix.data.tickflow_tier} />
-                  )}
                   {!customNames.has(item.name) && (
                     <span className="shrink-0 rounded bg-warning/15 px-1 py-0.5 text-[9px] font-medium leading-none text-warning">第三方</span>
                   )}
@@ -832,7 +815,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                   <div className="flex items-center gap-1 shrink-0">
                     {pluginUnavailable ? (
                       // 安装/卸载按钮只对"纯依赖型"插件(runtime≠none 且无 api_key_env)显示;
-                      // 带 Key 配置的插件不可用时, 卡片本身可点击进详情配 Key(如 TdxQuant 依赖已内置)。
+                      // 带 Key 配置的插件不可用时, 卡片本身可点击进详情配 Key。
                       plugin?.origin !== 'external' && plugin?.runtime !== 'none' && !plugin?.api_key_env && (
                         installing ? (
                           <span className="inline-flex items-center gap-1 text-[10px] text-accent">
@@ -908,7 +891,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
         )}
 
         <div className="mt-3 flex items-center gap-3 text-[10px] text-muted/50 flex-wrap">
-          <span>芯片: 高亮=服务中 · 灰=已适配 · <Lock className="inline h-2.5 w-2.5" />=需更高档位</span>
+          <span>芯片: 高亮=服务中 · 灰=已适配 · <Lock className="inline h-2.5 w-2.5" />=当前不可用</span>
           <span className="text-muted/30">·</span>
           <span>单击卡片查看介绍与配置, 点「套用」让该源接管其适配的全部能力</span>
         </div>
@@ -1177,7 +1160,6 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-[16px] leading-6 font-semibold text-foreground">TickFlow</h2>
             <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">第三方</span>
-            <AllTiersBadge />
             {active && (
               <span className="inline-flex items-center gap-1 text-[10px] text-accent bg-accent/10 px-2 py-1 rounded">
                 <Check className="h-2.5 w-2.5" /> 服务中

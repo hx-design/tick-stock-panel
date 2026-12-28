@@ -22,11 +22,16 @@ import { api } from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import { QK } from '@/lib/queryKeys'
 import type { ColumnConfig, ColumnGroup, ExtColumnDisplayConfig, CandleColumnConfig, IntradayColumnConfig, AuctionBarWidth, ChartLinkConfig, ColumnDisplayRule, ComputedColumnConfig, ComputedColumnPart } from '@/lib/list-columns'
-import { resolveCandleConfig, resolveIntradayConfig, hasAuctionVolumeField, isAuctionActive, AUCTION_WIDTH_RATIOS, resolveChartLink, LINK_HEIGHT_BOUNDS, restoreColumnsFromBaseline, supportsDisplayRule, createComputedColumn } from '@/lib/list-columns'
+import {
+  resolveCandleConfig, resolveIntradayConfig, hasAuctionVolumeField, isAuctionActive, AUCTION_WIDTH_RATIOS,
+  resolveChartLink, LINK_HEIGHT_BOUNDS, restoreColumnsFromBaseline, supportsDisplayRule, createComputedColumn,
+  resolveExtBarColors, type ExtBarConfig,
+} from '@/lib/list-columns'
 import { resolveDisplayValue, displayToneClass, parseComputedTemplate, resolveComputedPart, unmappedTemplateAliases } from '@/lib/column-display'
 import { compileDisplayExpression } from '@/lib/display-expression'
 import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
+import { ExtSparkChart } from '@/components/screener/ExtSparkChart'
 import { EVENT_COLORS, EVENT_LABELS } from '@/lib/daily-candle-events'
 import { useTheme } from '@/lib/theme'
 import type { MinuteKlineRow, KlineRow } from '@/lib/api'
@@ -61,7 +66,10 @@ export interface ListColumnCustomizerProps {
   baselineStore?: {
     get: () => ColumnConfig[] | null
     set: (cols: ColumnConfig[]) => void
+    /** 有多套方案时，将本地默认快照称为还原点，避免和全局方案混淆。 */
+    profileDefaults?: ColumnConfig[]
   }
+  toolbar?: React.ReactNode
   /** 需要显式保存的调用方可提供提交区。 */
   footer?: React.ReactNode
   submitting?: boolean
@@ -137,12 +145,12 @@ const EMPTY_EXT_TABLES: readonly { id: string; label: string; mode: string; colu
 /** 分时列「效果预览」固定样例数据 (零网络依赖): 6 根分钟K 围绕昨收 10 波动,
  *  竞价价格/匹配量/未匹配量各给少量点 — 配置面板据此即时反映当前配置效果 */
 const PREVIEW_ROWS: MinuteKlineRow[] = [
-  { datetime: '2026-10-20 09:31:00', open: 9.96, high: 9.97, low: 9.95, close: 9.96, volume: 320, amount: 3187 },
-  { datetime: '2026-10-20 09:32:00', open: 9.90, high: 9.91, low: 9.89, close: 9.90, volume: 540, amount: 5346 },
-  { datetime: '2026-10-20 09:33:00', open: 9.94, high: 9.95, low: 9.93, close: 9.94, volume: 210, amount: 2077 },
-  { datetime: '2026-10-20 09:34:00', open: 10.02, high: 10.03, low: 10.01, close: 10.02, volume: 760, amount: 7615 },
-  { datetime: '2026-10-20 09:35:00', open: 10.08, high: 10.09, low: 10.07, close: 10.08, volume: 900, amount: 9072 },
-  { datetime: '2026-10-20 09:36:00', open: 10.05, high: 10.06, low: 10.04, close: 10.05, volume: 430, amount: 4321 },
+  { datetime: '2026-10-20 09:31:00', open: 9.96, high: 9.97, low: 9.95, close: 9.96, volume: 320, amount: 318720 },
+  { datetime: '2026-10-20 09:32:00', open: 9.90, high: 9.91, low: 9.89, close: 9.90, volume: 540, amount: 534600 },
+  { datetime: '2026-10-20 09:33:00', open: 9.94, high: 9.95, low: 9.93, close: 9.94, volume: 210, amount: 208740 },
+  { datetime: '2026-10-20 09:34:00', open: 10.02, high: 10.03, low: 10.01, close: 10.02, volume: 760, amount: 761520 },
+  { datetime: '2026-10-20 09:35:00', open: 10.08, high: 10.09, low: 10.07, close: 10.08, volume: 900, amount: 907200 },
+  { datetime: '2026-10-20 09:36:00', open: 10.05, high: 10.06, low: 10.04, close: 10.05, volume: 430, amount: 432150 },
 ]
 /** 竞价预览序列: 价格 3 点 (<2 点会退化, 预览需要成线) + 匹配量/未匹配量各 2 点 */
 const PREVIEW_AUCTION = {
@@ -168,6 +176,52 @@ const PREVIEW_KLINES: KlineRow[] = [
     raw_low: 9.31, raw_close: 9.70, limit_down_price: 9.315 },
   { date: '2026-10-27', open: 9.75, high: 10.15, low: 9.63, close: 10.05, volume: 1900 },
 ]
+
+const PREVIEW_BARS: [string, number][] = [3, 5, -2, -4, -1, 2, 4, 7, 5, 8].map((v, i) => [String(i), v])
+
+function ExtBarColorFields({ config, onUpdate }: {
+  config: ExtBarConfig
+  onUpdate: (patch: ExtBarConfig) => void
+}) {
+  const colors = resolveExtBarColors(config)
+  return (
+    <>
+      <div className="flex items-center gap-2 text-xs">
+        <label className="flex flex-1 min-w-0 items-center gap-2">
+          <span className="text-secondary w-16 shrink-0">柱状图配色</span>
+          <select aria-label="柱状图配色" className={RULE_INPUT_CLS}
+            value={colors ? 'sign' : 'single'}
+            onChange={e => onUpdate({ barColorMode: e.target.value === 'sign' ? 'sign' : 'single' })}>
+            <option value="sign">按正负分色</option>
+            <option value="single">单色（主题色）</option>
+          </select>
+        </label>
+        {colors && (
+          <button type="button" disabled={!config.barColors}
+            onClick={() => onUpdate({ barColors: undefined })}
+            className="h-7 shrink-0 text-[11px] text-accent disabled:text-muted disabled:cursor-default">
+            恢复红绿
+          </button>
+        )}
+      </div>
+      {colors && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-secondary">
+          <div role="img" aria-label="柱状图配色预览" title="配色预览（示例数据）">
+            <ExtSparkChart kind="bar" points={PREVIEW_BARS} width={64} height={32} barConfig={config} />
+          </div>
+          {([['positive', '正值'], ['negative', '负值']] as const).map(([key, label]) => (
+            <label key={key} className="flex items-center gap-1.5 cursor-pointer">
+              <input type="color" aria-label={label + '颜色'} value={colors[key]}
+                onChange={e => onUpdate({ barColorMode: 'sign', barColors: { ...colors, [key]: e.target.value } })}
+                className="h-7 w-8 cursor-pointer rounded border border-border bg-elevated p-0.5 focus-visible:outline-accent" />
+              {label}
+            </label>
+          ))}
+        </div>
+      )}
+    </>
+  )
+}
 
 /** 显示规则字段组（表达式 / 着色 / 小数位 / 正号）。内置数值列与扩展列共用；
  *  示例原始值可改，右侧即时预览变换与着色效果（零网络依赖）。 */
@@ -447,6 +501,7 @@ export function ListColumnCustomizerInner({
   showStandaloneToggle = false,
   disableBackdropBlur = false,
   baselineStore,
+  toolbar,
   footer,
   submitting = false,
 }: ListColumnCustomizerProps) {
@@ -693,7 +748,7 @@ function extGranularityOf(
     const prev = columnsRef.current
     setConfigOpenId(null)
 
-    const restored = restoreColumnsFromBaseline(prev, baselineStore?.get() ?? null)
+    const restored = restoreColumnsFromBaseline(prev, baselineStore?.get() ?? baselineStore?.profileDefaults)
     if (restored) {
       onChangeRef.current(restored)
       return
@@ -949,6 +1004,7 @@ function extGranularityOf(
             <label className="flex items-center gap-2 text-xs">
               <span className="text-secondary w-16 shrink-0">展示形态</span>
               <select
+                aria-label="展示形态"
                 value={col.extDisplay?.snapshotRender ?? 'text'}
                 onChange={e => updateExtDisplay(col.id, { snapshotRender: e.target.value as 'text' | 'bar' | 'line' })}
                 className="flex-1 h-7 rounded bg-elevated border border-border text-foreground text-xs px-2 focus:outline-none focus:border-accent/50"
@@ -1001,6 +1057,7 @@ function extGranularityOf(
             <label className="flex items-center gap-2 text-xs">
               <span className="text-secondary w-16 shrink-0">展示形态</span>
               <select
+                aria-label="展示形态"
                 value={col.extDisplay?.snapshotRender ?? 'text'}
                 onChange={e => updateExtDisplay(col.id, { snapshotRender: e.target.value as 'text' | 'bar' | 'line' })}
                 className="flex-1 h-7 rounded bg-elevated border border-border text-foreground text-xs px-2 focus:outline-none focus:border-accent/50"
@@ -1043,6 +1100,9 @@ function extGranularityOf(
               </div>
             )}
           </>
+        )}
+        {displayGranularity && col.extDisplay?.snapshotRender === 'bar' && !showStandaloneToggle && (
+          <ExtBarColorFields config={col.extDisplay} onUpdate={patch => updateExtDisplay(col.id, patch)} />
         )}
         {/* 数字格式化配置: 千分位 + 单位换算 + 小数位(仅 number 类型字段) */}
         {col.source.type === 'ext' && isNumericFieldType(col.source.fieldType) && (
@@ -1094,7 +1154,7 @@ function extGranularityOf(
         {/* 显示规则 (表达式/着色): 与内置数值列共用同一组字段; 生效时优先于上方的数字格式 */}
         {col.source.type === 'ext' && isNumericFieldType(col.source.fieldType) && (
           <>
-            <div className="border-t border-border/40 pt-2 mt-1 text-[10px] text-muted">显示规则</div>
+            <div className="border-t border-border/40 pt-2 mt-1 text-[10px] text-muted">文字显示规则</div>
             <DisplayRuleFields col={col} onUpdate={patch => updateDisplayRule(col.id, patch)} />
           </>
         )}
@@ -1845,7 +1905,8 @@ function extGranularityOf(
             aria-label={title}
             aria-modal="true"
             aria-busy={submitting || undefined}
-            className="relative w-[900px] max-w-[94vw] max-h-[min(720px,82vh)] bg-base border border-border rounded-card shadow-2xl flex flex-col overflow-hidden"
+            className={`relative w-[900px] max-w-[94vw] bg-base border border-border rounded-card shadow-2xl flex flex-col overflow-hidden
+              ${toolbar ? 'h-[min(780px,92dvh)]' : 'max-h-[min(720px,82vh)]'}`}
           >
             {/* 头部: 标题 + 全局搜索 + 已选计数 + 关闭 */}
             <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 px-4 py-2.5 border-b border-border shrink-0">
@@ -1867,11 +1928,11 @@ function extGranularityOf(
                   onClick={saveAsBaseline}
                   disabled={submitting}
                   className="ml-auto sm:ml-0 shrink-0 h-7 px-2.5 rounded-btn bg-elevated border border-border text-[11px] text-secondary hover:text-foreground hover:border-accent/50 transition-colors disabled:opacity-50"
-                  title="把当前列配置设为默认方案；之后「恢复默认」回到这份设置"
+                  title={baselineStore.profileDefaults ? '保存后在本机记住当前方案的列配置，供以后还原' : '把当前列配置设为默认方案；之后「恢复默认」回到这份设置'}
                 >
                   {baselineSavedAt && Date.now() - baselineSavedAt < 2000
-                    ? (footer ? '✓ 已设为默认' : '✓ 已保存')
-                    : (footer ? '设为默认方案' : '保存为默认方案')}
+                    ? (baselineStore.profileDefaults ? '✓ 已标记' : footer ? '✓ 已设为默认' : '✓ 已保存')
+                    : (baselineStore.profileDefaults ? '设为还原点' : footer ? '设为默认方案' : '保存为默认方案')}
                 </button>
               )}
               <button onClick={onClose} disabled={submitting} aria-label="关闭列设置" className="p-1 rounded hover:bg-elevated text-muted hover:text-foreground transition-colors shrink-0 disabled:opacity-50">
@@ -1879,10 +1940,11 @@ function extGranularityOf(
               </button>
             </div>
 
+            {toolbar}
             {/* 两栏: 左=所有可选列, 右=已选择 (配置在已选行下方就地展开)。
                 弹窗高度自适应内容: min-h 下限防列少时过扁, 超过 max-h 时本行
                 收缩、两栏列表各自滚动。 */}
-            <div className="flex-1 flex flex-col sm:flex-row min-h-[260px]">
+            <div className={`flex-1 flex flex-col sm:flex-row ${toolbar ? 'min-h-0' : 'min-h-[260px]'}`}>
               {/* ── 左栏: 所有列 ── */}
               <div className="w-full sm:w-[340px] max-h-40 sm:max-h-none shrink-0 border-b sm:border-b-0 sm:border-r border-border flex flex-col min-h-0 bg-surface/20">
                 <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/50 shrink-0">
@@ -2044,7 +2106,7 @@ function extGranularityOf(
                       onClick={() => setConfirmReset(true)}
                       className="text-[10px] text-muted hover:text-foreground transition-colors"
                     >
-                      恢复默认
+                      {baselineStore?.profileDefaults && hasBaseline ? '还原列配置' : '恢复默认'}
                     </button>
                   </div>
                 </div>
@@ -2092,9 +2154,11 @@ function extGranularityOf(
                   className="w-[360px] rounded-card border border-border bg-base p-4 shadow-2xl"
                   onClick={e => e.stopPropagation()}
                 >
-                  <h4 className="text-sm font-medium text-foreground mb-1.5">确认恢复默认？</h4>
+                  <h4 className="text-sm font-medium text-foreground mb-1.5">{baselineStore?.profileDefaults ? '确认还原当前列方案？' : '确认恢复默认？'}</h4>
                   <p className="text-[11px] text-secondary leading-relaxed">
-                    {hasBaseline
+                    {baselineStore?.profileDefaults
+                      ? (hasBaseline ? '将恢复到此方案在本机设置的还原点。' : '本机尚未设置还原点，将恢复内置列并隐藏扩展列和合成列。')
+                      : hasBaseline
                       ? '将回到你保存的「默认方案」——列的顺序、显隐和所有列配置都会恢复成保存时的样子。'
                       : '还没有保存过默认方案，将回到内置默认：清空所有列配置、扩展列移出列表。'}
                   </p>
@@ -2112,7 +2176,7 @@ function extGranularityOf(
                       onClick={() => { resetAllColumns(); setConfirmReset(false) }}
                       className="px-3 py-1.5 rounded-btn bg-danger/90 text-white text-xs font-medium hover:bg-danger transition-colors"
                     >
-                      {hasBaseline ? '恢复到默认方案' : '恢复内置默认'}
+                      {hasBaseline ? (baselineStore?.profileDefaults ? '还原列配置' : '恢复到默认方案') : '恢复内置默认'}
                     </button>
                   </div>
                 </div>

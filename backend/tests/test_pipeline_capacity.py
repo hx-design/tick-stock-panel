@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from app.services import heavy_job_limiter, pipeline_jobs, preferences
 from app.services.heavy_job_limiter import HeavyJobLimiter
 from app.services.pipeline_jobs import JobCancelledError, JobStore, run_with_capacity
-from app.tickflow.repository import KlineRepository
+from app.tickflow.repository import DataStore, KlineRepository
 
 
 def wait_for(predicate, timeout=2):
@@ -320,7 +320,7 @@ def test_background_pipeline_entries_share_capacity(capacity, monkeypatch, tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("minute_outcome", ["success", "failure", "cancel"])
-async def test_scheduled_minute_allows_review_and_refresh(capacity, monkeypatch, minute_outcome):
+async def test_scheduled_minute_allows_review_and_refresh(capacity, monkeypatch, tmp_path, minute_outcome):
     from app.api import pipeline
     from app.jobs import daily_pipeline
     from app.services import lab_schedule
@@ -332,10 +332,7 @@ async def test_scheduled_minute_allows_review_and_refresh(capacity, monkeypatch,
     day = date(2026, 12, 15)
     minute_started, finish_minute = threading.Event(), threading.Event()
     result = pl.DataFrame({"symbol": ["000001.SZ"], "signal_limit_up": [True]})
-    repo = object.__new__(KlineRepository)
-    repo._enriched_cache = None
-    repo._enriched_warming = False
-    repo._enriched_cache_date = None
+    repo = KlineRepository(DataStore(tmp_path))
 
     def refresh_enriched():
         assert limiter.in_use == 2
@@ -344,7 +341,7 @@ async def test_scheduled_minute_allows_review_and_refresh(capacity, monkeypatch,
 
     monkeypatch.setattr(repo, "_refresh_enriched_impl", refresh_enriched)
     monkeypatch.setattr(repo, "refresh_cache", lambda: None)
-    quote = object.__new__(QuoteService)
+    quote = QuoteService()
     quote._repo = repo
     depth = DepthService()
     depth.set_repo(repo)
