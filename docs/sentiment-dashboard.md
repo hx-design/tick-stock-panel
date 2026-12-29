@@ -68,15 +68,24 @@ DATA_DIR=/path/to/data uv run python -m scripts.build_sentiment_dashboard --stdo
 
 **文件契约（优先）**：`<data_dir>/sentiment/live.json`，字段：`schema`（`tsp.sentiment.live/1`）、`as_of`（快照时戳，北京时间）、`trade_date`、`session`（morning/afternoon/standby/weekend）、`is_closed`（15:00 后首笔成功快照置 true 并保留末态，当日不再拉取）、`calibration`（盘中口径，含与日档的差异声明）、`metrics`（实时涨停/跌停/炸板池/炸板率/封板率/最高板/连板/首板/实时1进2/昨涨停开溢价与当前溢价中位/大面/核按钮/涨跌家数/全市场中位涨跌/>MA20 宽度）、`gate_preview`（日档闸门口径的盘中预览，advisory）、`baselines`（近 20 日滚动基线，会话启动时从日档 JSON 读一次，盘中只读）。读取端可 `from app.services.sentiment_live import read_live_snapshot` 直调，缺失/损坏返回 None。
 
-**选型**：不挂接 TSP 服务进程（需重启且行情回调线程禁止重计算），而是独立进程直接消费本机已配置的自定义行情源（`data/data_sources/eltdx.yaml` → 127.0.0.1:3021 tick adapter 全市场快照，与 TSP 服务同源同配置），对 TSP 运行路径与四窗链路零改动。涨跌停判定价/连板递推复用引擎盘中路径 `_compute_limit_signals_today`，与日档同源。
+**选型**：不挂接 TSP 服务进程（需重启且行情回调线程禁止重计算），而是独立进程直接消费本机已配置的自定义行情源，对 TSP 运行路径与四窗链路零改动。行情源默认 `--source fuyao`（扶摇内置插件全市场快照，字段契约与实时帧一致，股票名由维表关联补齐）；eltdx.yaml → 127.0.0.1:3021 tick adapter 亦可作候选，但其 `/realtime` 上游 akshare 断供时不可用（`/minute` 的 TDX 通道不受影响）。涨跌停判定价/连板递推复用引擎盘中路径 `_compute_limit_signals_today`，与日档同源。
 
 **节奏与待机**：工作日 09:25–11:30:30 / 12:59–15:05（北京时间）按 `--interval`（默认 45s，下限 10s）拉取；其余时间安静待机（仅时钟检查，不拉数据）。拉取失败保留上一份 live.json 并记日志，进程不退出。日志默认在 `<data_dir>/sentiment/live-daemon.log`。
 
 ```bash
+# 常驻 (推荐): systemd 瞬态 unit — 归属 PID1 而非启动会话, 会话结束进程不被清理;
+# 且不继承启动 shell 的环境变量 (本机 shell 的 SOCKS/HTTP 代理变量会劫持 httpx,
+# 导致 YAML 源加载失败与行情请求超时)。unit 已存在时会拒绝重复创建, 天然防重复拉起。
+systemd-run --unit=tsp-sentiment-live --property=Restart=on-failure \
+  --working-directory=/root/workspace/work/record/gupiao/tick-stock-panel/backend \
+  /root/workspace/work/record/gupiao/tick-stock-panel/backend/.venv/bin/python \
+  -m scripts.run_sentiment_live \
+  --data-dir /root/workspace/work/record/gupiao/tick-stock-panel/data --source fuyao
+
 cd backend
-nohup .venv/bin/python -m scripts.run_sentiment_live >/dev/null 2>&1 &   # 常驻
-.venv/bin/python -m scripts.run_sentiment_live --once                    # 单次快照(调试)
-kill <pid>                                                               # 停止
+.venv/bin/python -m scripts.run_sentiment_live --once --source fuyao   # 单次快照(调试)
+systemctl status tsp-sentiment-live                                    # 查看状态
+systemctl stop tsp-sentiment-live                                      # 停止
 ```
 
 **已知偏差（相对日档定版）**：溢价参考价优先用快照 `prev_close`（交易所参考价），缺失回退昨日原始收盘（除权日个别标的可能偏差）；>MA20 用原始价 MA20（日档为前复权口径，仅近 20 日内除权标的可能有差异）；盘中 1进2 随封板状态变化，以日档定版为准。

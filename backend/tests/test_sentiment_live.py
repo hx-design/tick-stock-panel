@@ -271,3 +271,35 @@ def test_fetch_realtime_rows_no_source_fails_closed(tmp_path, monkeypatch):
         raise AssertionError("无 realtime 源应抛错")
     except RuntimeError as e:
         assert "realtime" in str(e)
+
+
+def test_fetch_realtime_rows_builtin_plugin_source_on_demand(tmp_path, monkeypatch):
+    # --source 指向内置插件 (如 fuyao): include_plugins=False 的常规加载不注册
+    # 内置插件 (且会剔除上一 tick 注册的实例), 应按需 load_bundled_manifest
+    # 注册后选用指定源, 而不是回退 candidates[0]
+    from app.data_providers.custom import loader
+
+    class _Fuyao:
+        name = "fuyao"
+
+        def get_realtime(self):
+            return [{"symbol": "000001.SZ", "last_price": 1.0}]
+
+    class _Eltdx:
+        name = "eltdx"
+
+        def get_realtime(self):
+            raise AssertionError("不应回退到 eltdx")
+
+    providers: dict[str, object] = {"eltdx": _Eltdx()}
+
+    monkeypatch.setattr(loader, "load_all", lambda *a, **k: None)
+    monkeypatch.setattr(loader, "names", lambda: set(providers))
+    monkeypatch.setattr(loader, "provider_has_dataset",
+                        lambda n, d: d == "realtime")
+    monkeypatch.setattr(loader, "load_bundled_manifest",
+                        lambda n: providers.setdefault(n, _Fuyao()))
+    monkeypatch.setattr(loader, "get_provider", lambda n: providers[n])
+
+    rows = sl.fetch_realtime_rows(tmp_path, "fuyao")
+    assert rows == [{"symbol": "000001.SZ", "last_price": 1.0}]

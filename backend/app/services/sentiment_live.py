@@ -9,8 +9,8 @@
 
 选型 (报告详见 docs/sentiment-dashboard.md「盘中 live」节):
 - 不挂接 TSP 服务进程 (需重启 + 行情回调线程禁重计算, 违反今晚上线约束),
-  而是独立进程直接消费本机已配置的自定义行情源 (data/data_sources/*.yaml,
-  当前为 eltdx → 127.0.0.1:3021 tick adapter), 与 TSP 服务零耦合。
+  而是独立进程直接消费本机已配置的自定义行情源 (data/data_sources/*.yaml
+  或内置插件如 fuyao, 经 --source 指定), 与 TSP 服务零耦合。
 - 涨跌停判定价/连板递推直接复用引擎盘中路径
   app.indicators.pipeline._compute_limit_signals_today (与 TSP 实时总览同一
   实现), 保证与日档口径同源。
@@ -475,12 +475,24 @@ def read_live_snapshot(data_dir: Path) -> dict | None:
 
 
 def fetch_realtime_rows(data_dir: Path, source: str | None = None) -> list[dict]:
-    """通过 TSP 已配置的自定义行情源拉全市场实时快照 (与 TSP 服务同源同配置)。"""
+    """通过 TSP 已配置的自定义行情源拉全市场实时快照 (与 TSP 服务同源同配置)。
+
+    指定源可以是 data_sources 下的 YAML 源, 也可以是内置插件 (如 fuyao)。
+    常规加载用 include_plugins=False: 不注册内置插件, 且每 tick 会剔除上一
+    tick 注册的实例, 因此指定源不在候选时按需 load_bundled_manifest 单独
+    注册一次再重查 (插件不可用则照常回退 candidates[0])。
+    """
     from app.data_providers.custom import loader
 
+    def _candidates() -> list[str]:
+        return [n for n in sorted(loader.names())
+                if loader.provider_has_dataset(n, "realtime")]
+
     loader.load_all(Path(data_dir) / "data_sources", include_plugins=False)
-    candidates = [n for n in sorted(loader.names())
-                  if loader.provider_has_dataset(n, "realtime")]
+    candidates = _candidates()
+    if source and source not in candidates:
+        loader.load_bundled_manifest(source)
+        candidates = _candidates()
     if not candidates:
         raise RuntimeError(f"{data_dir}/data_sources 下无 realtime 能力的自定义数据源")
     name = source if source in candidates else candidates[0]
